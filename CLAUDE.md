@@ -1,0 +1,82 @@
+# nimbar – notatki dla Claude
+
+Dok zastępujący pasek zadań Windows 11: Electron (UI + proces główny) i pomocnik w C# (.NET 10, WinAPI/WinRT).
+Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj są rzeczy, których nie widać od razu z kodu.
+
+## Współpraca z użytkownikiem
+- **Odpowiadaj po polsku, w stylu przyjaznym ADHD:** krótko, nagłówki/pogrubienia, listy, na końcu „co teraz zrobić”.
+- Napisy w UI są po polsku.
+- Po zmianie: zbuduj, zainstaluj, a potem **poproś użytkownika, żeby sam uruchomił nimbar z menu Start** (patrz „MSIX” niżej).
+- Testy na ekranie ograniczaj do minimum. Nie zmieniaj tapety ani ustawień Windows do testów. Nie włączaj autostartu bez prośby.
+- Nie zostawiaj otwartego `--remote-debugging-port`.
+- Nie czytaj ani nie wypisuj zawartości `~/.claude/.credentials.json` i `~/.codex/*` (tokeny). Kod może je czytać, Ty nie.
+- Komendy helpera, które coś zmieniają w systemie (kosz, tapeta, radia, motyw…), uruchamiaj tylko za zgodą.
+
+## Architektura
+- `main.js`: okno doku i IPC.
+  - Okno jest przezroczyste, zawsze na wierzchu i **przepuszcza kliknięcia** (`setIgnoreMouseEvents` z `forward`).
+  - Wysokość okna to `dockH + PANEL_SPACE` (600 px), przyklejone do dolnej albo górnej krawędzi. **Menu i karty muszą się zmieścić w tych ~600 px** (dlatego `#menu.winx` jest zagęszczone).
+  - Uruchamia helpera i rozmawia z nim przez stdin/stdout (`hcall`, timeout 12 s).
+  - `ipcMain.handle('helper')` blokuje z renderera komendy `taskbar` i `appbar`.
+  - Kanał IPC `open`:
+    - URI (`ms-settings:`, `https:` …) otwiera przez `shell.openExternal`;
+    - ścieżki `C:\…` otwiera przez `shell.openPath`;
+    - `*.msc` otwiera przez `openPath` z System32 (ShellExecute, żeby zadziałało UAC);
+    - resztę uruchamia przez `spawn(cmd, args)`; polecenia z argumentami mają ukryte okno konsoli.
+  - Ikony: `app.getFileIcon`. Exe bez własnej ikony (np. Menedżer zadań) dostają ikonę ogólną. Wykrywamy to przez porównanie z ikoną pustego tymczasowego `.exe` i wtedy zwracamy `null`, a renderer bierze ikonę okna z helpera (`appIcon`, WM_GETICON).
+  - Oszczędzanie RAM: `app.disableHardwareAcceleration()`, `disable-features=…`, `spellcheck:false`.
+- `preload.js`: `window.api`. Zdarzenia z main: `tick`, `blur`, `windows`, `saver`.
+- `lib/ai-local.js`: limity AI z lokalnych CLI.
+  - Claude: endpoint `api.anthropic.com/api/oauth/usage` z tokenem z `.credentials.json` i nagłówkiem User-Agent `claude-cli/…`.
+  - Transkrypty `~/.claude/projects` czyta **przyrostowo** (cache rozmiaru per plik). Wczytywanie całych plików kosztowało ok. 150 MB RAM.
+- `lib/secrets.js` (DPAPI) i `lib/screentime.js`.
+- `renderer/`: zwykłe skrypty (bez modułów) ładowane po kolei w `index.html`: `mock.js`, `lib/*`, `core.js`, `widgets/*.js`.
+- `helper/Program.cs`: protokół JSON-lines, jedno żądanie na linię: `{id, cmd, args}` → `{id, ok, result|error}`.
+  - Komendy: ping, taskbar, appbar, appbarRemove, workarea, windows, appIcon, thumbs, activate, closeWindow, procs, temp, net, media, mediaCmd, volume, mic, audio, saver, start, brightness, theme, radios, keys, layout, recycle, emptyRecycle, wallpaper, dnd, trayItems, trayClick.
+  - `TrimLoop`: co 3 min GC i `SetProcessWorkingSetSize`.
+  - W `Helper.csproj`: `ConserveMemory=7`, bez ConcurrentGC i TieredPGO.
+
+## ⚠️ Pułapki (każda już raz coś zepsuła)
+- **Wspólny globalny zakres renderera:** wszystkie pliki `renderer/**/*.js` dzielą jeden zakres. Zdublowany `const` na najwyższym poziomie (np. `seen` w core.js i apps.js) wywala **cały** plik i dok jest pusty. Przed dodaniem globalnej nazwy zrób grep po `renderer/`.
+- **MSIX / wirtualizacja AppData:** nimbar uruchomiony z powłoki Claude zapisuje ustawienia do prywatnej kopii AppData. **Nigdy nie uruchamiaj nimbar sam**, tylko proś użytkownika o start z menu Start.
+- **Zamykanie:** `taskkill /im nimbar.exe` bez `/f`, a potem czekaj, aż znikną procesy `nimbar` i `nimbar-helper`. `Stop-Process -Force` na nimbar zamroził kiedyś pasek. Twarde zabicie helpera pomija przywracanie paska zadań. Ratunek: `restore-taskbar.ps1`.
+- **Menu Win+X:** nie da się go przesunąć nad logo w doku. Jest przypięte do przycisku Start ukrytego paska, a Explorer przez ok. 1,1 s po otwarciu cofa każdą zmianę pozycji, co daje miganie. Dlatego prawy klik na logo Start rysuje **własne menu** z pozycjami Win+X (`apps.js`, hak `menu`).
+- **PowerShell przy edycji JS:** `"…${x}…"` w podwójnych cudzysłowach zjada interpolację JS. Do edycji używaj narzędzia Edit. Pliki mają mieszane końce linii (CRLF/LF).
+- **`data-change="X"`** wywołuje `act[X]`. Nazwy akcji nie mogą się kłócić (checkbox „desk” odpalał kiedyś Win+D, stąd `deskOpt`).
+- **Battery API:** `dischargingTime` przez kilka minut po odłączeniu zasilacza ma wartość `Infinity` (Windows jeszcze szacuje). UI pokazuje wtedy „Szacuję czas pracy…”.
+- **Token Claude Code** w `.credentials.json` odświeża tylko CLI `claude`. Aplikacja desktopowa Claude go nie odświeża, więc widżet pokazuje „Token wygasł”. Obejście: uruchomić `claude` w terminalu. Trwałe rozwiązanie (nimbar sam odświeża token albo `claude setup-token`) czeka na decyzję użytkownika.
+
+## Widżety
+Jeden widżet to `def({...})` w `renderer/widgets/*.js`. Pola:
+- `id`, `cat`, `name`, `desc`, `w`: szerokość w kafelkach;
+- `every`: odświeżanie w ms;
+- `data(ctx)` → dane, `sample`: dane przykładowe;
+- `tile(d, ctx)` i `card(d, ctx)` → HTML;
+- `act: { nazwa(ctx, el, e) }`, wywoływane przez `data-act` / `data-change` / `data-enter`; suwak z `data-live` działa na żywo;
+- `click`, `menu(ctx, e)`: zwraca dodatkowe pozycje menu albo `null`, gdy widżet sam obsłużył prawy klik;
+- `insight(d)` → powiadomienie, `defaults`, `conn`, `preview`, `hidden`.
+
+`ctx` ma: `cfg`, `save()`, `refresh()`, `render()`, `data`, `el`.
+Pomocnicze funkcje z `core.js`: `fmt.*`, `ui.ring/spark/bars/kv/stack…`, `icon()`, `showMenu(x, y, items, cls)`, `notify()`, `esc()`, `$()`.
+
+Widżet aplikacji (`apps.js`):
+- przeciąganie oparte na pointer events z animacją FLIP; kolejność zapisuje się w `cfg.order`, przypięte i uruchomione aplikacje mają wspólną kolejność;
+- klik w aplikację z kilkoma oknami aktywuje ostatnio używane okno;
+- przycisk „Pokaż pulpit”: `cfg.desk`.
+
+## Praca: budowanie, instalacja, test
+- **Podgląd UI bez Electrona:** `.claude/launch.json` → konfiguracja `preview` (`node scripts/preview.js`, port 5179, dane z `mock.js`).
+  - Widżet dodasz w konsoli przez `addWidget('battery')`.
+  - Stan jest w `localStorage['nimbar']`.
+  - Battery API w przeglądarce podaje prawdziwą baterię laptopa.
+- **Testy:** `npm test` (node --test, `test/unit.test.js`).
+- **Instalacja nowej wersji:**
+  ```powershell
+  npm run dist      # helper jako jeden plik exe w bin/helper-dist, potem instalator NSIS przez junction w %TEMP% (ścieżki >260 znaków)
+  taskkill /im nimbar.exe   # bez /f, poczekaj aż znikną nimbar i nimbar-helper
+  Start-Process -Wait "dist\nimbar Setup 1.0.1.exe" -ArgumentList '/S'
+  ```
+  - Weryfikacja: poszukaj charakterystycznego fragmentu nowego kodu w tekście `%LOCALAPPDATA%\Programs\nimbar\resources\app.asar`.
+  - Błąd „Lock file is already being held” przy budowie: po prostu ponów.
+- **Test pojedynczej komendy helpera:** uruchom `%LOCALAPPDATA%\Programs\nimbar\resources\helper\nimbar-helper.exe` z przekierowanym stdin/stdout, wyślij linię JSON i przeczytaj odpowiedź. Używaj tylko komend tylko do odczytu, a przed testem upewnij się, że nimbar nie działa.
+- **Pomiar RAM:** suma prywatnej pamięci procesów `nimbar` + `nimbar-helper`. Ostatnio ok. 184 MB (przedtem ok. 320 MB).

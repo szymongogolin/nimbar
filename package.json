@@ -1,0 +1,64 @@
+{
+  "name": "nimbar",
+  "version": "1.0.1",
+  "description": "Smart dock for Windows 11 with live widgets",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --keep-taskbar",
+    "build:helper": "dotnet build helper -c Release -o bin/helper",
+    "test": "node --test test/unit.test.js",
+    "preview": "node scripts/preview.js",
+    "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dist.ps1"
+  },
+  "keywords": [],
+  "author": "nimbar",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "productName": "nimbar",
+  "build": {
+    "appId": "com.nimbar.dock",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "lib/**",
+      "renderer/**",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "bin/helper-dist",
+        "to": "helper",
+        "filter": [
+          "nimbar-helper.exe"
+        ]
+      },
+      {
+        "from": "restore-taskbar.ps1",
+        "to": "restore-taskbar.ps1"
+      }
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "installerLanguages": [
+        "pl_PL"
+      ],
+      "language": "1045",
+      "include": "build/installer.nsh",
+      "shortcutName": "nimbar"
+    }
+  }
+}

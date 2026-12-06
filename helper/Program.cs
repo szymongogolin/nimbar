@@ -1,0 +1,902 @@
+// nimbar-helper: Windows-only system bridge for the dock.
+// Protocol: one JSON object per line on stdin {id, cmd, args}; replies {id, ok, result|error} on stdout.
+// Pushes {event:"tick", data} every second. Restores the Windows taskbar when stdin closes or the parent exits.
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
+using System.IO; // UseWPF drops it from the implicit usings
+using System.Windows.Automation;
+using System.Management;
+using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Win32;
+using NAudio.CoreAudioApi;
+using Windows.Devices.Radios;
+using Windows.Media.Control;
+
+static class Helper
+{
+    static readonly object OutLock = new();
+    static volatile bool HideTaskbar;
+    static IntPtr AppBarHwnd = IntPtr.Zero;
+    static IntPtr LastFg = IntPtr.Zero;
+    static int ParentPid;
+
+    static void Send(object o)
+    {
+        var s = JsonSerializer.Serialize(o);
+        lock (OutLock) { Console.Out.WriteLine(s); Console.Out.Flush(); }
+    }
+
+    // the helper idles most of the time: after startup, then every few minutes, compact the GC heap and hand
+    // untouched pages back to Windows, so the always-on process holds what it really uses, not its startup peak
+    static async Task TrimLoop()
+    {
+        await Task.Delay(20000);
+        while (true)
+        {
+            GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+            SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, -1, -1);
+            await Task.Delay(TimeSpan.FromMinutes(3));
+        }
+    }
+    [DllImport("kernel32")] static extern bool SetProcessWorkingSetSize(IntPtr h, nint min, nint max);
+    static async Task Main(string[] argv)
+    {
+        Console.OutputEncoding = new UTF8Encoding(false);
+        SetProcessDpiAwarenessContext(new IntPtr(-4)); // per-monitor v2: physical pixels everywhere, same as Electron's window
+        if (argv.Length > 0) int.TryParse(argv[0], out ParentPid);
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreAll();
+        _ = Task.Run(TickLoop);
+        WatchWindows();
+        WatchSaver();
+        _ = Task.Run(TrimLoop);
+        var stdin = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+        string line;
+        while ((line = await stdin.ReadLineAsync()) != null)
+        {
+            var l = line;
+            _ = Task.Run(async () =>
+            {
+                JsonNode id = null;
+                try
+                {
+                    var req = JsonNode.Parse(l);
+                    id = req["id"]?.DeepClone();
+                    var res = await Handle(req["cmd"]!.GetValue<string>(), req["args"] as JsonObject ?? new JsonObject());
+                    Send(new { id, ok = true, result = res });
+                }
+                catch (Exception e) { Send(new { id, ok = false, error = e.Message }); }
+            });
+        }
+        RestoreAll();
+    }
+
+    static void RestoreAll()
+    {
+        HideTaskbar = false; // first, so the tick loop cannot hide the taskbar again while we exit
+        try { ApplyTaskbar(false); } catch { }
+        try { RemoveAppBar(); } catch { }
+        try { var h = FindWindow(OverflowCls, null); if (h != IntPtr.Zero) Ghost(h, false); } catch { } // the real flyout is visible again
+    }
+
+    static async Task<object> Handle(string cmd, JsonObject a)
+    {
+        switch (cmd)
+        {
+            case "ping": return "pong";
+            case "taskbar":
+                HideTaskbar = a["hide"]?.GetValue<bool>() ?? false;
+                ApplyTaskbar(HideTaskbar);
+                return HideTaskbar;
+            case "appbar": return SetAppBar(new IntPtr(long.Parse(a["hwnd"]!.ToString())), a["edge"]!.ToString(), a["height"]!.GetValue<int>());
+            case "appbarRemove": RemoveAppBar(); return true;
+            case "workarea": { var r = new RECT(); SystemParametersInfo(0x30, 0, ref r, 0); return new { r.Left, r.Top, r.Right, r.Bottom }; }
+            case "windows": return ListWindows();
+            case "appIcon": return await AppIcon(new IntPtr(long.Parse(a["hwnd"]!.ToString())));
+            case "thumbs": return Thumbs(a["hwnds"]!.AsArray().Select(x => new IntPtr(long.Parse(x!.ToString()))).ToArray());
+            case "activate": return Activate(new IntPtr(long.Parse(a["hwnd"]!.ToString())), a["toggle"]?.GetValue<bool>() ?? false);
+            case "closeWindow": PostMessage(new IntPtr(long.Parse(a["hwnd"]!.ToString())), 0x0010, IntPtr.Zero, IntPtr.Zero); return true;
+            case "procs": return await TopProcs();
+            case "temp": return Temperature();
+            case "net": return NetRate();
+            case "media": return await Media();
+            case "mediaCmd": return await MediaCmd(a["action"]!.ToString());
+            case "volume": return Volume(DataFlow.Render, a);
+            case "mic": return Volume(DataFlow.Capture, a);
+            case "audio": return Audio(a);
+            case "saver": return await Saver(a["on"]?.GetValue<bool>());
+            case "start":
+                // clicking the dock already dismissed an open Start; pressing Win now would only reopen it
+                if (!StartOpen && Environment.TickCount64 - StartClosedAt < 700) return false;
+                SendKeys("win"); return true;
+            case "brightness": return Brightness(a["set"]?.GetValue<int>());
+            case "theme": return Theme(a["light"]?.GetValue<bool>());
+            case "radios": return await Radios(a["kind"]?.ToString(), a["on"]?.GetValue<bool>());
+            case "keys": SendKeys(a["combo"]!.ToString()); return true;
+            case "layout": return Layout();
+            case "recycle": return Recycle();
+            case "emptyRecycle": return SHEmptyRecycleBin(IntPtr.Zero, null, 0) == 0; // flags 0: Windows shows its own confirmation
+            case "wallpaper": return SystemParametersInfo(0x14, 0, a["path"]!.ToString(), 3);
+            case "dnd": return Dnd(a["on"]?.GetValue<bool>());
+            case "trayItems": return await TrayItems();
+            case "trayClick": return await TrayClick(a["i"]!.GetValue<int>(), a["name"]!.ToString(), a["right"]?.GetValue<bool>() ?? false);
+            default: throw new Exception("unknown cmd " + cmd);
+        }
+    }
+
+    // ---------- hidden tray icons ----------
+    // The dock draws its own panel, but the Windows 11 overflow flyout stays the source of the icons and the click
+    // target: it is kept invisible and click-through (layered, alpha 0) and driven through UI Automation.
+    const string OverflowCls = "TopLevelWindowForOverflowXamlIsland";
+    static void Ghost(IntPtr h, bool on)
+    {
+        long ex = GetWindowLongPtr(h, -20).ToInt64();
+        if (on) { SetWindowLongPtr(h, -20, new IntPtr(ex | 0x80020)); SetLayeredWindowAttributes(h, 0, 0, 2); } // LAYERED|TRANSPARENT, LWA_ALPHA 0
+        else SetWindowLongPtr(h, -20, new IntPtr(ex & ~0x80020L));
+    }
+    static async Task<IntPtr> OpenOverflow()
+    {
+        var h = FindWindow(OverflowCls, null);
+        if (h != IntPtr.Zero) { Ghost(h, true); if (IsWindowVisible(h)) return h; }
+        SendKeys("win+b"); await Task.Delay(120); SendKeys("enter"); // focus the (hidden) taskbar's tray, open its chevron
+        for (int i = 0; i < 60; i++)
+        {
+            await Task.Delay(25);
+            h = FindWindow(OverflowCls, null);
+            if (h == IntPtr.Zero) continue;
+            Ghost(h, true); // the window is created on first use, so it can flash once after Explorer starts
+            if (IsWindowVisible(h)) return h;
+        }
+        return IntPtr.Zero;
+    }
+    static async Task<List<AutomationElement>> TrayButtons(IntPtr h)
+    {
+        var cond = new PropertyCondition(AutomationElement.AutomationIdProperty, "NotifyItemIcon");
+        for (int i = 0; i < 20; i++)
+        {
+            var c = AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants, cond).Cast<AutomationElement>().ToList();
+            if (c.Count > 0) return c;
+            await Task.Delay(25);
+        }
+        return new();
+    }
+    static void CloseOverflow(IntPtr h) { if (ClassName(GetForegroundWindow()) == OverflowCls) SendKeys("esc"); } // only when it has the keyboard
+    static async Task<object> TrayItems()
+    {
+        var h = await OpenOverflow();
+        if (h == IntPtr.Zero) return Array.Empty<object>();
+        var btns = await TrayButtons(h);
+        await Task.Delay(120); // icons are drawn a frame after the buttons exist
+        GetWindowRect(h, out var wr);
+        using var shot = new Bitmap(wr.Right - wr.Left, wr.Bottom - wr.Top, PixelFormat.Format32bppRgb);
+        using (var g = Graphics.FromImage(shot)) { var dc = g.GetHdc(); PrintWindow(h, dc, 2); g.ReleaseHdc(dc); } // PW_RENDERFULLCONTENT draws the XAML island even at alpha 0
+        var items = btns.Select(b =>
+        {
+            var img = b.FindFirst(TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Image));
+            var r = (img ?? b).Current.BoundingRectangle;
+            var rc = Rectangle.Intersect(new Rectangle((int)r.X - wr.Left - 2, (int)r.Y - wr.Top - 2, (int)r.Width + 4, (int)r.Height + 4), new Rectangle(0, 0, shot.Width, shot.Height));
+            string icon = null;
+            if (rc.Width > 2 && rc.Height > 2)
+            {
+                using var crop = KeyOut(shot, rc);
+                using var ms = new MemoryStream(); crop.Save(ms, ImageFormat.Png);
+                icon = "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
+            }
+            return (object)new { name = b.Current.Name.Trim(), icon };
+        }).ToList();
+        CloseOverflow(h);
+        return items;
+    }
+    // The capture has the flyout's backdrop baked in. Key it out: the backdrop colour is the median of the 2px ring around
+    // the icon, alpha grows with the distance from it, and colour is un-blended. shortcut: icons with parts close to the
+    // backdrop colour get slightly see-through there; a second capture over another backdrop would give exact alpha.
+    static Bitmap KeyOut(Bitmap src, Rectangle rc)
+    {
+        var ring = new List<Color>();
+        for (int x = rc.Left; x < rc.Right; x++) { ring.Add(src.GetPixel(x, rc.Top)); ring.Add(src.GetPixel(x, rc.Bottom - 1)); }
+        for (int y = rc.Top; y < rc.Bottom; y++) { ring.Add(src.GetPixel(rc.Left, y)); ring.Add(src.GetPixel(rc.Right - 1, y)); }
+        var bg = ring.OrderBy(c => c.R + c.G + c.B).ElementAt(ring.Count / 2);
+        var o = new Bitmap(rc.Width, rc.Height, PixelFormat.Format32bppArgb);
+        for (int y = 0; y < rc.Height; y++)
+            for (int x = 0; x < rc.Width; x++)
+            {
+                var p = src.GetPixel(rc.X + x, rc.Y + y);
+                int dr = p.R - bg.R, dg = p.G - bg.G, db = p.B - bg.B;
+                double a = Math.Clamp((Math.Sqrt(dr * dr + dg * dg + db * db) - 6) / 26, 0, 1);
+                if (a == 0) continue; // stays transparent
+                int Un(int c, int k) => Math.Clamp((int)Math.Round(k + (c - k) / a), 0, 255);
+                o.SetPixel(x, y, Color.FromArgb((int)(a * 255), Un(p.R, bg.R), Un(p.G, bg.G), Un(p.B, bg.B)));
+            }
+        return o;
+    }
+    // Clicks the i-th hidden icon (checked by name, since icons come and go) right after the user clicked it in the
+    // dock's panel. The flyout is slid under the cursor, made hit-testable at alpha 1 (still invisible) and gets a real
+    // click, so the app sees exactly what the Windows tray would send and opens its menu or window next to the dock.
+    // (UIA Invoke and the menu key were tried: the XAML tray ignores the menu key.)
+    static async Task<object> TrayClick(int i, string name, bool right)
+    {
+        var h = await OpenOverflow();
+        if (h == IntPtr.Zero) return false;
+        var btns = await TrayButtons(h);
+        var b = i < btns.Count && btns[i].Current.Name.Trim() == name ? btns[i] : btns.FirstOrDefault(e => e.Current.Name.Trim() == name);
+        if (b == null) { CloseOverflow(h); return false; }
+        GetCursorPos(out var c);
+        GetWindowRect(h, out var wr);
+        var r = b.Current.BoundingRectangle;
+        SetWindowPos(h, new IntPtr(-1), c.X - (int)(r.X + r.Width / 2 - wr.Left), c.Y - (int)(r.Y + r.Height / 2 - wr.Top), 0, 0, 0x0001 | 0x0010); // TOPMOST, NOSIZE|NOACTIVATE
+        SetWindowLongPtr(h, -20, new IntPtr(GetWindowLongPtr(h, -20).ToInt64() & ~0x20L)); // not click-through while clicking
+        SetLayeredWindowAttributes(h, 0, 1, 2);
+        await Task.Delay(40);
+        mouse_event(right ? 0x0008u : 0x0002u, 0, 0, 0, UIntPtr.Zero); // RIGHTDOWN / LEFTDOWN at the cursor
+        mouse_event(right ? 0x0010u : 0x0004u, 0, 0, 0, UIntPtr.Zero);
+        await Task.Delay(150);
+        Ghost(h, true);
+        return true;
+    }
+
+    // ---------- tick: foreground app, fullscreen, idle, taskbar keep-hidden, parent watch ----------
+    static async Task TickLoop()
+    {
+        while (true)
+        {
+            try
+            {
+                if (ParentPid > 0) { try { if (Process.GetProcessById(ParentPid).HasExited) Exit(); } catch (ArgumentException) { Exit(); } }
+                if (HideTaskbar) ApplyTaskbar(true); // Explorer re-shows it after restarts and display changes
+                var fg = GetForegroundWindow();
+                GetWindowThreadProcessId(fg, out var pid);
+                bool own = IsOwn((int)pid);
+                if (!own && fg != IntPtr.Zero) LastFg = fg;
+                var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+                GetLastInputInfo(ref lii);
+                Send(new
+                {
+                    @event = "tick",
+                    data = new
+                    {
+                        exe = own ? null : ExeName((int)pid),
+                        title = own ? null : WindowText(fg),
+                        fullscreen = !own && IsFullscreen(fg),
+                        idleMs = (uint)Environment.TickCount - lii.dwTime
+                    }
+                });
+            }
+            catch { }
+            await Task.Delay(1000);
+        }
+    }
+
+    static void Exit() { RestoreAll(); Environment.Exit(0); }
+
+    static bool IsOwn(int pid)
+    {
+        if (pid == Environment.ProcessId || pid == ParentPid) return true;
+        try { return Process.GetProcessById(pid).ProcessName.Equals("electron", StringComparison.OrdinalIgnoreCase) || Process.GetProcessById(pid).ProcessName.Equals("nimbar", StringComparison.OrdinalIgnoreCase); } catch { return false; }
+    }
+
+    static bool IsFullscreen(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return false;
+        var cls = ClassName(h);
+        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Windows.UI.Core.CoreWindow") return false;
+        // click-through overlays (WS_EX_TRANSPARENT) cover the screen without being a game or a video
+        if ((GetWindowLongPtr(h, -20).ToInt64() & 0x20) != 0) return false;
+        GetWindowRect(h, out var r);
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        GetMonitorInfo(MonitorFromWindow(h, 2), ref mi);
+        return r.Left <= mi.rcMonitor.Left && r.Top <= mi.rcMonitor.Top && r.Right >= mi.rcMonitor.Right && r.Bottom >= mi.rcMonitor.Bottom;
+    }
+
+    // ---------- taskbar + appbar ----------
+    // The dock lives on the primary screen only, so only the primary taskbar is hidden; restore shows them all.
+    static void ApplyTaskbar(bool hide)
+    {
+        var t = FindWindow("Shell_TrayWnd", null);
+        if (t != IntPtr.Zero && IsWindowVisible(t) == hide) ShowWindow(t, hide ? 0 : 5); // SW_HIDE / SW_SHOW
+        if (hide) return;
+        IntPtr s = IntPtr.Zero;
+        while ((s = FindWindowEx(IntPtr.Zero, s, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
+            if (!IsWindowVisible(s)) ShowWindow(s, 5);
+    }
+
+    // total = the dock's full height from the screen edge, in physical pixels (the helper is per-monitor DPI aware,
+    // like the Electron window). At the bottom the hidden taskbar still reserves its strip and the shell stacks our
+    // bar above it, so only the part of the dock that sticks out above that strip is registered.
+    static object SetAppBar(IntPtr hwnd, string edge, int total)
+    {
+        int height = total;
+        if (edge == "bottom")
+        {
+            var st = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>() };
+            bool autoHide = (SHAppBarMessage(4, ref st) & 1) != 0; // ABM_GETSTATE & ABS_AUTOHIDE
+            GetWindowRect(FindWindow("Shell_TrayWnd", null), out var tr);
+            var pm = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            GetMonitorInfo(MonitorFromWindow(hwnd, 1), ref pm);
+            int reserved = !autoHide && tr.Bottom >= pm.rcMonitor.Bottom && tr.Top > pm.rcMonitor.Top ? tr.Bottom - tr.Top : 0;
+            height = total - reserved;
+            if (height <= 0) { RemoveAppBar(); return new { reserved, height = 0 }; }
+        }
+        if (AppBarHwnd != IntPtr.Zero && AppBarHwnd != hwnd) RemoveAppBar();
+        var abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>(), hWnd = hwnd, uCallbackMessage = 0x0400 + 77 };
+        if (AppBarHwnd == IntPtr.Zero) { SHAppBarMessage(0, ref abd); AppBarHwnd = hwnd; } // ABM_NEW
+        var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        GetMonitorInfo(MonitorFromWindow(hwnd, 1), ref mi);
+        abd.uEdge = edge == "top" ? 1u : 3u;
+        abd.rc = mi.rcMonitor;
+        if (edge == "top") abd.rc.Bottom = abd.rc.Top + height; else abd.rc.Top = abd.rc.Bottom - height;
+        SHAppBarMessage(2, ref abd); // ABM_QUERYPOS
+        if (edge == "top") abd.rc.Bottom = abd.rc.Top + height; else abd.rc.Top = abd.rc.Bottom - height;
+        SHAppBarMessage(3, ref abd); // ABM_SETPOS
+        return new { abd.rc.Left, abd.rc.Top, abd.rc.Right, abd.rc.Bottom };
+    }
+
+    static void RemoveAppBar()
+    {
+        if (AppBarHwnd == IntPtr.Zero) return;
+        var abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>(), hWnd = AppBarHwnd };
+        SHAppBarMessage(1, ref abd); // ABM_REMOVE
+        AppBarHwnd = IntPtr.Zero;
+    }
+
+    // ---------- windows ----------
+    static object ListWindows()
+    {
+        var list = new List<object>();
+        var fg = LastFg;
+        EnumWindows((h, _) =>
+        {
+            if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
+            var ex = GetWindowLongPtr(h, -20).ToInt64();
+            if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true; // tool window, not app window
+            DwmGetWindowAttribute(h, 14, out int cloaked, 4);
+            if (cloaked != 0) return true;
+            var title = WindowText(h);
+            if (string.IsNullOrWhiteSpace(title)) return true;
+            GetWindowThreadProcessId(h, out var pid);
+            if (IsOwn((int)pid)) return true;
+            var path = ExePath((int)AppPid(h, pid));
+            // Explorer hosts other shell apps (Control Panel…) in its own process; the taskbar tells them apart by AppUserModelID
+            var app = path != null && path.EndsWith(@"\explorer.exe", StringComparison.OrdinalIgnoreCase) ? WindowAumid(h) : null;
+            if (app == "Microsoft.Windows.Explorer") app = null;
+            list.Add(new { hwnd = h.ToInt64().ToString(), title, path, app, active = h == fg, minimized = IsIconic(h) });
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+    static string WindowAumid(IntPtr h)
+    {
+        var iid = typeof(IPropertyStore).GUID;
+        if (SHGetPropertyStoreForWindow(h, ref iid, out var ps) != 0) return null;
+        try
+        {
+            var key = new PROPERTYKEY { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 }; // PKEY_AppUserModel_ID
+            if (ps.GetValue(ref key, out var v) != 0) return null;
+            try { return v.vt == 31 ? Marshal.PtrToStringUni(v.p) : null; } // VT_LPWSTR
+            finally { PropVariantClear(ref v); }
+        }
+        finally { Marshal.ReleaseComObject(ps); }
+    }
+    // Store tiles carry wide transparent margins; crop to the drawn part (plus a little air) so they match exe icons
+    static byte[] TrimLogo(byte[] png)
+    {
+        using var src = new Bitmap(new MemoryStream(png));
+        int l = src.Width, t = src.Height, r = -1, b = -1;
+        for (int y = 0; y < src.Height; y++)
+            for (int x = 0; x < src.Width; x++)
+                if (src.GetPixel(x, y).A > 24) { l = Math.Min(l, x); t = Math.Min(t, y); r = Math.Max(r, x); b = Math.Max(b, y); }
+        if (r < 0) return png;
+        int side = (int)(Math.Max(r - l + 1, b - t + 1) * 1.08), cx = (l + r + 1) / 2, cy = (t + b + 1) / 2;
+        using var o = new Bitmap(64, 64);
+        using (var g = Graphics.FromImage(o))
+        {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.DrawImage(src, new Rectangle(0, 0, 64, 64), new Rectangle(cx - side / 2, cy - side / 2, side, side), GraphicsUnit.Pixel);
+        }
+        using var ms = new MemoryStream(); o.Save(ms, ImageFormat.Png);
+        return ms.ToArray();
+    }
+    // Store apps (Settings, Calculator…) run inside an ApplicationFrameHost frame; the app itself owns the CoreWindow child
+    static uint AppPid(IntPtr h, uint pid)
+    {
+        var core = FindWindowEx(h, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null);
+        if (core != IntPtr.Zero) GetWindowThreadProcessId(core, out pid);
+        return pid;
+    }
+
+    // Icon for a window whose exe has none worth showing: packaged apps (new Teams, Settings, Store apps) get the logo
+    // Windows shows in Start; other windows their own window icon.
+    static async Task<string> AppIcon(IntPtr h)
+    {
+        GetWindowThreadProcessId(h, out var pid);
+        pid = AppPid(h, pid);
+        var hp = OpenProcess(0x1000, false, (int)pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (hp != IntPtr.Zero)
+            try
+            {
+                int n = 512; var full = new StringBuilder(n);
+                if (GetPackageFullName(hp, ref n, full) == 0)
+                {
+                    int m = 512; var aumid = new StringBuilder(m);
+                    var id = GetApplicationUserModelId(hp, ref m, aumid) == 0 ? aumid.ToString() : null;
+                    var pkg = new Windows.Management.Deployment.PackageManager().FindPackageForUser("", full.ToString());
+                    var entries = await pkg.GetAppListEntriesAsync();
+                    var entry = entries.FirstOrDefault(e => e.AppUserModelId == id) ?? entries.FirstOrDefault();
+                    if (entry != null)
+                    {
+                        using var st = (await entry.DisplayInfo.GetLogo(new Windows.Foundation.Size(64, 64)).OpenReadAsync()).AsStreamForRead();
+                        using var ms = new MemoryStream(); await st.CopyToAsync(ms);
+                        return "data:image/png;base64," + Convert.ToBase64String(TrimLogo(ms.ToArray()));
+                    }
+                }
+            }
+            catch { }
+            finally { CloseHandle(hp); }
+        IntPtr hi = IntPtr.Zero;
+        foreach (var size in new[] { 1, 2, 0 }) // ICON_BIG, ICON_SMALL2, ICON_SMALL
+            if (SendMessageTimeout(h, 0x007F, new IntPtr(size), IntPtr.Zero, 2, 200, out hi) != IntPtr.Zero && hi != IntPtr.Zero) break; // WM_GETICON, SMTO_ABORTIFHUNG
+        if (hi == IntPtr.Zero) hi = GetClassLongPtr(h, -14); // GCLP_HICON
+        if (hi == IntPtr.Zero) return null;
+        using var bmp = Icon.FromHandle(hi).ToBitmap();
+        using var o = new MemoryStream(); bmp.Save(o, ImageFormat.Png);
+        return "data:image/png;base64," + Convert.ToBase64String(o.ToArray());
+    }
+
+    // Push the window list the moment it changes (open, close, show, hide, minimize, focus, title, cloak) instead of
+    // waiting for the dock's next poll. Out-of-context WinEvents need a thread with a message loop.
+    static volatile bool StartOpen;
+    static long StartClosedAt;
+    static WinEventProc WinEvt; // kept in a field so the GC does not collect the callback
+    static int windowsDirty;
+    static string lastWindows;
+    static void WatchWindows()
+    {
+        new Thread(() =>
+        {
+            WinEvt = (_, ev, h, idObject, idChild, _, _) =>
+            {
+                if (idObject != 0 || idChild != 0 || h == IntPtr.Zero) return; // the window itself, not its parts
+                if (ev != 0x8001 && GetAncestor(h, 2) != h) return; // top-level only (a destroyed window has no ancestor left)
+                if (ev == 0x0003)
+                {
+                    GetWindowThreadProcessId(h, out var pid);
+                    if (!IsOwn((int)pid)) LastFg = h;
+                    var start = ExeName((int)pid) is { } x && (x.Equals("StartMenuExperienceHost.exe", StringComparison.OrdinalIgnoreCase) || x.Equals("SearchHost.exe", StringComparison.OrdinalIgnoreCase));
+                    if (StartOpen && !start) StartClosedAt = Environment.TickCount64;
+                    StartOpen = start;
+                }
+                if (Interlocked.Exchange(ref windowsDirty, 1) == 1) return;
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(80); // one update for a burst of events
+                    windowsDirty = 0;
+                    var s = JsonSerializer.Serialize(ListWindows());
+                    if (s == lastWindows) return;
+                    lastWindows = s;
+                    Send(new { @event = "windows", data = JsonNode.Parse(s) });
+                });
+            };
+            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x0016, 0x0017), (0x8001, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018) })
+                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MINIMIZE start/end, DESTROY/SHOW/HIDE, NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
+            while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref msg);
+        }) { IsBackground = true }.Start();
+    }
+
+    // peek thumbnails of just the asked windows (Electron's desktopCapturer grabs every window and took ~1 s).
+    // Cropped to the DWM frame so the invisible resize borders do not show; minimized windows have nothing to draw.
+    static Dictionary<string, string> Thumbs(IntPtr[] hs)
+    {
+        var res = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
+        Parallel.ForEach(hs, h =>
+        {
+            try
+            {
+                if (IsIconic(h) || !GetWindowRect(h, out var wr)) return;
+                if (DwmGetWindowRect(h, 9, out var fr, 16) != 0) fr = wr; // DWMWA_EXTENDED_FRAME_BOUNDS
+                int w = fr.Right - fr.Left, ht = fr.Bottom - fr.Top;
+                if (w < 8 || ht < 8) return;
+                using var shot = new Bitmap(wr.Right - wr.Left, wr.Bottom - wr.Top, PixelFormat.Format32bppRgb);
+                using (var g = Graphics.FromImage(shot)) { var dc = g.GetHdc(); var ok = PrintWindow(h, dc, 2); g.ReleaseHdc(dc); if (!ok) return; }
+                double k = Math.Min(1, Math.Min(400.0 / w, 240.0 / ht));
+                using var small = new Bitmap(Math.Max(1, (int)(w * k)), Math.Max(1, (int)(ht * k)), PixelFormat.Format24bppRgb);
+                using (var g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                    g.DrawImage(shot, new Rectangle(0, 0, small.Width, small.Height), fr.Left - wr.Left, fr.Top - wr.Top, w, ht, GraphicsUnit.Pixel);
+                }
+                using var ms = new MemoryStream();
+                small.Save(ms, ImageFormat.Jpeg);
+                res[h.ToString()] = "data:image/jpeg;base64," + Convert.ToBase64String(ms.ToArray());
+            }
+            catch { } // a window that closed mid-capture just has no thumbnail
+        });
+        return new(res);
+    }
+
+    static object Activate(IntPtr h, bool toggle)
+    {
+        if (toggle && h == LastFg && !IsIconic(h)) { ShowWindow(h, 6); LastFg = IntPtr.Zero; return "minimized"; } // SW_MINIMIZE
+        if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE
+        keybd_event(0x12, 0, 0, UIntPtr.Zero); // ALT press lets us take foreground
+        SetForegroundWindow(h);
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        LastFg = h;
+        return "activated";
+    }
+
+    // ---------- processes ----------
+    static async Task<object> TopProcs()
+    {
+        var t0 = new Dictionary<int, (string name, TimeSpan cpu)>();
+        foreach (var p in Process.GetProcesses())
+            try { t0[p.Id] = (p.ProcessName, p.TotalProcessorTime); } catch { }
+        var sw = Stopwatch.StartNew();
+        await Task.Delay(700);
+        var cpu = new Dictionary<string, double>();
+        var ram = new Dictionary<string, long>();
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                if (p.Id == 0 || p.ProcessName == "Idle") continue;
+                ram[p.ProcessName] = ram.GetValueOrDefault(p.ProcessName) + p.PrivateMemorySize64;
+                if (t0.TryGetValue(p.Id, out var prev))
+                    cpu[p.ProcessName] = cpu.GetValueOrDefault(p.ProcessName) + (p.TotalProcessorTime - prev.cpu).TotalMilliseconds;
+            }
+            catch { }
+        }
+        var ms = sw.Elapsed.TotalMilliseconds * Environment.ProcessorCount;
+        return new
+        {
+            cpu = cpu.OrderByDescending(k => k.Value).Take(5).Select(k => new { name = k.Key, pct = Math.Round(k.Value / ms * 100, 1) }),
+            ram = ram.OrderByDescending(k => k.Value).Take(5).Select(k => new { name = k.Key, bytes = k.Value })
+        };
+    }
+
+    static object Temperature()
+    {
+        try
+        {
+            using var s = new ManagementObjectSearcher(@"root\CIMV2", "SELECT Temperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation");
+            foreach (ManagementObject o in s.Get()) { var k = Convert.ToDouble(o["Temperature"]); if (k > 200) return Math.Round(k - 273.15); }
+        }
+        catch { }
+        try
+        {
+            using var s = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature");
+            foreach (ManagementObject o in s.Get()) return Math.Round(Convert.ToDouble(o["CurrentTemperature"]) / 10 - 273.15);
+        }
+        catch { }
+        return null;
+    }
+
+    static long prevRx, prevTx; static DateTime prevNet;
+    static object NetRate()
+    {
+        long rx = 0, tx = 0;
+        foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (n.OperationalStatus != OperationalStatus.Up || n.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+            var st = n.GetIPStatistics(); rx += st.BytesReceived; tx += st.BytesSent;
+        }
+        var now = DateTime.UtcNow; var dt = (now - prevNet).TotalSeconds;
+        object r = prevNet == default || dt <= 0 ? new { down = 0.0, up = 0.0 } : new { down = Math.Max(0, (rx - prevRx) / dt), up = Math.Max(0, (tx - prevTx) / dt) };
+        prevRx = rx; prevTx = tx; prevNet = now;
+        return r;
+    }
+
+    // ---------- media ----------
+    static GlobalSystemMediaTransportControlsSessionManager mgr;
+    static string thumbKey; static string thumbB64;
+    static async Task<GlobalSystemMediaTransportControlsSession> Session()
+    {
+        mgr ??= await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+        return mgr.GetCurrentSession();
+    }
+
+    static async Task<object> Media()
+    {
+        var s = await Session();
+        if (s == null) return null;
+        var p = await s.TryGetMediaPropertiesAsync();
+        var pb = s.GetPlaybackInfo();
+        var tl = s.GetTimelineProperties();
+        var playing = pb.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+        var pos = tl.Position.TotalSeconds;
+        if (playing) pos += (DateTimeOffset.Now - tl.LastUpdatedTime).TotalSeconds;
+        var key = p.Title + "|" + p.Artist;
+        if (key != thumbKey)
+        {
+            thumbKey = key; thumbB64 = null;
+            try
+            {
+                if (p.Thumbnail != null)
+                {
+                    using var st = (await p.Thumbnail.OpenReadAsync()).AsStreamForRead();
+                    using var ms = new MemoryStream(); await st.CopyToAsync(ms);
+                    thumbB64 = Convert.ToBase64String(ms.ToArray());
+                }
+            }
+            catch { }
+        }
+        return new { title = p.Title, artist = p.Artist, album = p.AlbumTitle, app = s.SourceAppUserModelId, playing, position = Math.Min(pos, tl.EndTime.TotalSeconds), duration = tl.EndTime.TotalSeconds, thumb = thumbB64 };
+    }
+
+    static async Task<object> MediaCmd(string action)
+    {
+        var s = await Session();
+        if (s == null) return false;
+        return action switch
+        {
+            "toggle" => await s.TryTogglePlayPauseAsync(),
+            "next" => await s.TrySkipNextAsync(),
+            "prev" => await s.TrySkipPreviousAsync(),
+            _ => false
+        };
+    }
+
+    // ---------- audio ----------
+    static object Volume(DataFlow flow, JsonObject a)
+    {
+        using var en = new MMDeviceEnumerator();
+        using var d = en.GetDefaultAudioEndpoint(flow, Role.Multimedia);
+        var v = d.AudioEndpointVolume;
+        if (a["level"] != null) v.MasterVolumeLevelScalar = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
+        if (a["mute"] != null) v.Mute = a["mute"]!.GetValue<bool>();
+        return new { name = d.FriendlyName, level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute };
+    }
+
+    // EarTrumpet-style mixer: output devices, the default one's master volume and one row per app (its sessions grouped by exe).
+    // Args: device (id) makes it the default output; app (key) with level/mute sets that app's sessions.
+    static object Audio(JsonObject a)
+    {
+        using var en = new MMDeviceEnumerator();
+        if (a["device"] != null)
+        {
+            var pc = (IPolicyConfig)new PolicyConfigClient();
+            for (int role = 0; role < 3; role++) pc.SetDefaultEndpoint(a["device"]!.ToString(), role); // console, multimedia, communications
+        }
+        using var d = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+        var mgr = d.AudioSessionManager;
+        mgr.RefreshSessions();
+        var groups = new Dictionary<string, (string name, string path, List<AudioSessionControl> ss)>();
+        var all = mgr.Sessions;
+        for (int i = 0; i < all.Count; i++)
+        {
+            var s = all[i];
+            if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired) continue;
+            string key, name, path = null;
+            if (s.IsSystemSoundsSession) { key = "system"; name = "Dźwięki systemowe"; }
+            else
+            {
+                var pid = (int)s.GetProcessID;
+                path = ExePath(pid);
+                key = path ?? "pid:" + pid;
+                string desc = null;
+                try { if (path != null) desc = FileVersionInfo.GetVersionInfo(path).FileDescription; } catch { }
+                name = !string.IsNullOrWhiteSpace(desc) ? desc : path != null ? Path.GetFileNameWithoutExtension(path) : !string.IsNullOrEmpty(s.DisplayName) && !s.DisplayName.StartsWith("@") ? s.DisplayName : "Aplikacja " + pid;
+            }
+            if (!groups.TryGetValue(key, out var g)) groups[key] = g = (name, path, new List<AudioSessionControl>());
+            g.ss.Add(s);
+        }
+        if (a["app"] != null && groups.TryGetValue(a["app"]!.ToString(), out var t))
+            foreach (var s in t.ss)
+            {
+                if (a["level"] != null) s.SimpleAudioVolume.Volume = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
+                if (a["mute"] != null) s.SimpleAudioVolume.Mute = a["mute"]!.GetValue<bool>();
+            }
+        var v = d.AudioEndpointVolume;
+        return new
+        {
+            device = d.ID, name = d.FriendlyName, level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
+            devices = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).Select(x => new { id = x.ID, name = x.FriendlyName }).ToArray(),
+            apps = groups.Select(kv => new { key = kv.Key, kv.Value.name, kv.Value.path, level = Math.Round(kv.Value.ss[0].SimpleAudioVolume.Volume, 2), mute = kv.Value.ss[0].SimpleAudioVolume.Mute })
+                .OrderBy(x => x.key == "system").ThenBy(x => x.name).ToArray()
+        };
+    }
+
+    // Undocumented but stable since Vista: the only way to change the default audio device (what EarTrumpet and the Sound panel use).
+    [ComImport, Guid("870af99c-171d-4f9e-af0d-e63df40c2bc9")] class PolicyConfigClient { }
+    [ComImport, Guid("f8679f50-850a-41cf-9c72-430f290290c8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicyConfig
+    {
+        void _0(); void _1(); void _2(); void _3(); void _4(); void _5(); void _6(); void _7(); void _8(); void _9(); // slots before SetDefaultEndpoint, never called
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+
+    // Energy saver (Windows 11 24H2+). WinRT's EnergySaverStatus and SYSTEM_POWER_STATUS miss the standard level,
+    // so the state comes from GUID_ENERGY_SAVER_STATUS (0 off, 1 standard, 2 high; registration delivers it at once).
+    // Switching it has no public API: Settings and Quick Settings publish DWORD 1 (on) / 2 (off) to this WNF state name.
+    // Checked on this machine (build 26300): both directions switch and read back.
+    static volatile int SaverState = -1;
+    static PowerNotify SaverCb; // kept so the GC does not collect the callback
+    static void WatchSaver()
+    {
+        var g = new Guid("550e8400-e29b-41d4-a716-446655440000");
+        SaverCb = (_, type, s) =>
+        {
+            if (type != 0x8013) return 0; // PBT_POWERSETTINGCHANGE
+            var v = Marshal.ReadInt32(s, 20); // POWERBROADCAST_SETTING: GUID (16), DataLength (4), Data
+            var changed = SaverState >= 0 && (v > 0) != (SaverState > 0);
+            SaverState = v;
+            if (changed) Send(new { @event = "saver", data = v > 0 });
+            return 0;
+        };
+        var p = new DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback = SaverCb };
+        try { PowerSettingRegisterNotification(ref g, 2, ref p, out _); } catch { } // DEVICE_NOTIFY_CALLBACK; older Windows: state stays unknown
+    }
+    static async Task<object> Saver(bool? on)
+    {
+        if (on != null && (SaverState > 0) != on.Value)
+        {
+            uint v = on.Value ? 1u : 2u;
+            RtlPublishWnfStateData(0x41C6013DA3BC3075UL, IntPtr.Zero, ref v, 4, IntPtr.Zero);
+            for (int i = 0; i < 20 && (SaverState > 0) != on.Value; i++) await Task.Delay(50); // wait for Windows to confirm
+        }
+        return new { on = SaverState > 0, known = SaverState >= 0 };
+    }
+    delegate uint PowerNotify(IntPtr ctx, uint type, IntPtr setting);
+    struct DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { public PowerNotify Callback; public IntPtr Context; }
+    [DllImport("powrprof")] static extern uint PowerSettingRegisterNotification(ref Guid g, uint flags, ref DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS p, out IntPtr h);
+    [DllImport("ntdll")] static extern int RtlPublishWnfStateData(ulong name, IntPtr type, ref uint buf, int len, IntPtr scope);
+
+    // ---------- display / theme / radios / dnd ----------
+    static object Brightness(int? set)
+    {
+        try
+        {
+            if (set != null)
+            {
+                using var m = new ManagementObjectSearcher(@"root\WMI", "SELECT * FROM WmiMonitorBrightnessMethods");
+                foreach (ManagementObject o in m.Get()) o.InvokeMethod("WmiSetBrightness", new object[] { 1u, (byte)Math.Clamp(set.Value, 0, 100) });
+            }
+            using var s = new ManagementObjectSearcher(@"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness");
+            foreach (ManagementObject o in s.Get()) return Convert.ToInt32(o["CurrentBrightness"]);
+        }
+        catch { }
+        return null; // external monitors without DDC/WMI support
+    }
+
+    const string PersonalizeKey = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    static object Theme(bool? light)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(PersonalizeKey);
+        if (light != null)
+        {
+            k.SetValue("AppsUseLightTheme", light.Value ? 1 : 0, RegistryValueKind.DWord);
+            k.SetValue("SystemUsesLightTheme", light.Value ? 1 : 0, RegistryValueKind.DWord);
+            SendMessageTimeout(new IntPtr(0xffff), 0x1A, IntPtr.Zero, "ImmersiveColorSet", 2, 1000, out _);
+        }
+        return new { light = Convert.ToInt32(k.GetValue("AppsUseLightTheme", 1)) == 1 };
+    }
+
+    static async Task<object> Radios(string kind, bool? on)
+    {
+        await Radio.RequestAccessAsync();
+        var list = await Radio.GetRadiosAsync();
+        if (kind != null && on != null)
+            foreach (var r in list.Where(r => r.Kind.ToString().Equals(kind, StringComparison.OrdinalIgnoreCase)))
+                await r.SetStateAsync(on.Value ? RadioState.On : RadioState.Off);
+        return list.Select(r => new { kind = r.Kind.ToString(), name = r.Name, on = r.State == RadioState.On });
+    }
+
+    // shortcut: toggles the global "show notifications" switch; Windows 11 Focus/DND has no public API.
+    static object Dnd(bool? on)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\PushNotifications");
+        if (on != null) k.SetValue("ToastEnabled", on.Value ? 0 : 1, RegistryValueKind.DWord);
+        return new { on = Convert.ToInt32(k.GetValue("ToastEnabled", 1)) == 0 };
+    }
+
+    static object Layout()
+    {
+        var tid = GetWindowThreadProcessId(LastFg, out _);
+        var lcid = GetKeyboardLayout(tid).ToInt64() & 0xffff;
+        try { var c = new CultureInfo((int)lcid); return new { code = c.TwoLetterISOLanguageName.ToUpperInvariant(), name = c.DisplayName }; }
+        catch { return new { code = "?", name = lcid.ToString() }; }
+    }
+
+    static object Recycle()
+    {
+        var i = new SHQUERYRBINFO { cbSize = Marshal.SizeOf<SHQUERYRBINFO>() };
+        SHQueryRecycleBin(null, ref i);
+        return new { items = i.i64NumItems, bytes = i.i64Size };
+    }
+
+    static readonly Dictionary<string, byte> Vk = new()
+    {
+        ["win"] = 0x5B, ["ctrl"] = 0x11, ["shift"] = 0x10, ["alt"] = 0x12, ["space"] = 0x20, ["tab"] = 0x09, ["esc"] = 0x1B, ["enter"] = 0x0D,        ["play"] = 0xB3, ["next"] = 0xB0, ["prev"] = 0xB1, ["volup"] = 0xAF, ["voldown"] = 0xAE, ["mute"] = 0xAD, ["prtsc"] = 0x2C,
+    };
+    static void SendKeys(string combo)
+    {
+        var keys = combo.ToLowerInvariant().Split('+').Select(k => Vk.TryGetValue(k, out var v) ? v : (byte)char.ToUpperInvariant(k[0])).ToArray();
+        foreach (var k in keys) keybd_event(k, 0, 0, UIntPtr.Zero);
+        foreach (var k in keys.Reverse()) keybd_event(k, 0, 2, UIntPtr.Zero);
+    }
+
+    // ---------- small win32 helpers ----------
+    static string WindowText(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, sb.Capacity); return sb.ToString(); }
+    static string ClassName(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, sb.Capacity); return sb.ToString(); }
+    static string ExePath(int pid)
+    {
+        var h = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return null;
+        try { var sb = new StringBuilder(1024); int n = sb.Capacity; return QueryFullProcessImageName(h, 0, sb, ref n) ? sb.ToString() : null; }
+        finally { CloseHandle(h); }
+    }
+    static string ExeName(int pid) { var p = ExePath(pid); return p == null ? null : Path.GetFileName(p); }
+
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint n);
+        [PreserveSig] int GetAt(uint i, out PROPERTYKEY k);
+        [PreserveSig] int GetValue(ref PROPERTYKEY k, out PROPVARIANT v);
+        [PreserveSig] int SetValue(ref PROPERTYKEY k, ref PROPVARIANT v);
+        [PreserveSig] int Commit();
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PROPVARIANT { public ushort vt, r1, r2, r3; public IntPtr p, p2; }
+    [DllImport("shell32")] static extern int SHGetPropertyStoreForWindow(IntPtr h, ref Guid iid, out IPropertyStore ps);
+    [DllImport("ole32")] static extern int PropVariantClear(ref PROPVARIANT v);
+    delegate void WinEventProc(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time);
+    [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam, lParam; public uint time; public int x, y; }
+    [DllImport("user32")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+    [DllImport("user32")] static extern int GetMessage(out MSG m, IntPtr h, uint min, uint max);
+    [DllImport("user32")] static extern IntPtr DispatchMessage(ref MSG m);
+    [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("user32")] static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+    [DllImport("user32", EntryPoint = "GetClassLongPtrW")] static extern IntPtr GetClassLongPtr(IntPtr h, int i);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern int GetPackageFullName(IntPtr hProcess, ref int len, StringBuilder name);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern int GetApplicationUserModelId(IntPtr hProcess, ref int len, StringBuilder id);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+    [StructLayout(LayoutKind.Sequential)] struct APPBARDATA { public uint cbSize; public IntPtr hWnd; public uint uCallbackMessage, uEdge; public RECT rc; public IntPtr lParam; }
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUTINFO { public uint cbSize, dwTime; }
+    [StructLayout(LayoutKind.Sequential)] struct SHQUERYRBINFO { public int cbSize; public long i64Size, i64NumItems; }
+
+    [DllImport("user32")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32")] static extern IntPtr FindWindow(string c, string w);
+    [DllImport("user32")] static extern IntPtr FindWindowEx(IntPtr p, IntPtr after, string c, string w);
+    [DllImport("user32")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
+    [DllImport("user32")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
+    [DllImport("user32", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v);
+    [DllImport("user32")] static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
+    [DllImport("user32")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("user32")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32")] static extern void mouse_event(uint f, int dx, int dy, uint data, UIntPtr extra);
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [DllImport("user32")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32")] static extern bool GetLastInputInfo(ref LASTINPUTINFO i);
+    [DllImport("user32")] static extern IntPtr GetKeyboardLayout(uint tid);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool SystemParametersInfo(uint a, uint p, string v, uint f);
+    [DllImport("user32")] static extern bool SystemParametersInfo(uint a, uint p, ref RECT v, uint f);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, string l, uint f, uint t, out IntPtr r);
+    [DllImport("dwmapi")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int size);
+    [DllImport("dwmapi", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmGetWindowRect(IntPtr h, int a, out RECT v, int size);
+    [DllImport("shell32")] static extern uint SHAppBarMessage(uint msg, ref APPBARDATA d);
+    [DllImport("shell32", CharSet = CharSet.Unicode)] static extern int SHQueryRecycleBin(string root, ref SHQUERYRBINFO i);
+    [DllImport("shell32", CharSet = CharSet.Unicode)] static extern int SHEmptyRecycleBin(IntPtr h, string root, uint flags);
+    [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int f, StringBuilder s, ref int n);
+}

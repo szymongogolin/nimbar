@@ -1,0 +1,291 @@
+// nimbar main process: dock window, helper bridge, local store, secrets, HTTP proxy.
+const { app, BrowserWindow, ipcMain, screen, shell, safeStorage, dialog } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn } = require('child_process');
+const screentime = require('./lib/screentime');
+const aiLocal = require('./lib/ai-local');
+const secretsLib = require('./lib/secrets');
+
+if (!app.requestSingleInstanceLock()) app.quit();
+// a small dock needs no GPU acceleration: software compositing draws it fine and the GPU process shrinks by ~100 MB
+app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,HardwareMediaKeyHandling,MediaSessionService');
+
+const DATA = app.getPath('userData');
+const STORE = path.join(DATA, 'store.json');
+const SECRETS = path.join(DATA, 'secrets.json');
+const KEEP_TASKBAR = process.argv.includes('--keep-taskbar');
+// tile heights; M + 12 = 48 DIP = the Windows 11 taskbar. shortcut: assumes the default taskbar, not the "smaller buttons" option
+const SIZES = { S: 30, M: 36, L: 44 };
+const PANEL_SPACE = 600;
+
+const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
+function writeJsonAtomic(f, v) { const t = f + '.tmp'; fs.writeFileSync(t, JSON.stringify(v)); fs.renameSync(t, f); }
+
+let store = readJson(STORE, {});
+let secrets = readJson(SECRETS, {});
+let saveTimer;
+const saveStore = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => writeJsonAtomic(STORE, store), 400); };
+const settings = () => ({ size: 'M', edge: 'bottom', hideTaskbar: true, ...(store.settings || {}) });
+
+// ---------- helper bridge ----------
+let helper, hbuf = '', hseq = 0, quitting = false;
+const hwait = new Map();
+function startHelper() {
+  const exe = app.isPackaged
+    ? path.join(process.resourcesPath, 'helper', 'nimbar-helper.exe')
+    : path.join(__dirname, 'bin', 'helper', 'nimbar-helper.exe');
+  if (!fs.existsSync(exe)) return console.warn('nimbar-helper.exe missing: run "npm run build:helper"');
+  // detached: keeps the helper out of libuv's kill-on-close job, so it outlives a crash long enough to restore the taskbar
+  helper = spawn(exe, [String(process.pid)], { windowsHide: true, detached: true });
+  lastBar = null; // a fresh helper holds no AppBar yet
+  helper.stdout.setEncoding('utf8');
+  helper.stdout.on('data', d => {
+    hbuf += d;
+    let i;
+    while ((i = hbuf.indexOf('\n')) >= 0) {
+      const line = hbuf.slice(0, i); hbuf = hbuf.slice(i + 1);
+      let m; try { m = JSON.parse(line); } catch { continue; }
+      if (m.event) { onHelperEvent(m.event, m.data); continue; }
+      const w = hwait.get(m.id);
+      if (w) { hwait.delete(m.id); m.ok ? w.res(m.result) : w.rej(new Error(m.error)); }
+    }
+  });
+  helper.on('exit', () => {
+    helper = null;
+    for (const w of hwait.values()) w.rej(new Error('helper exited'));
+    hwait.clear();
+    if (!quitting) setTimeout(startHelper, 2000);
+  });
+  applyTaskbar();
+}
+function hcall(cmd, args = {}) {
+  if (!helper) return Promise.reject(new Error('helper not running'));
+  return new Promise((res, rej) => {
+    const id = ++hseq;
+    hwait.set(id, { res, rej });
+    helper.stdin.write(JSON.stringify({ id, cmd, args }) + '\n');
+    setTimeout(() => { if (hwait.delete(id)) rej(new Error('timeout')); }, 12000);
+  });
+}
+const hideTaskbarOn = () => settings().hideTaskbar && !KEEP_TASKBAR;
+function applyTaskbar() { if (helper) hcall('taskbar', { hide: hideTaskbarOn() }).catch(() => {}); }
+
+let fullscreenHidden = false;
+function onHelperEvent(ev, data) {
+  if (ev === 'windows') return win?.webContents.send('windows', data); // pushed by the helper the moment windows change
+  if (ev === 'saver') return win?.webContents.send('saver', data); // energy saver switched (from the dock or Quick Settings)
+  if (ev !== 'tick') return;
+  store.screen = screentime.addTick(store.screen || {}, new Date(), data.exe, data.idleMs);
+  saveStore();
+  if (win && data.fullscreen !== fullscreenHidden) {
+    fullscreenHidden = data.fullscreen;
+    fullscreenHidden ? win.hide() : win.showInactive();
+  }
+  // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
+  if (win && !fullscreenHidden) {
+    const g = geometry(), b = win.getBounds();
+    if (['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow();
+  }
+  win?.webContents.send('tick', data);
+}
+
+// ---------- dock window ----------
+let win;
+function geometry() {
+  const s = settings();
+  const d = screen.getPrimaryDisplay();
+  const area = hideTaskbarOn() ? d.bounds : d.workArea;
+  const dockH = SIZES[s.size] + 12; // tile + 2x4px dock padding + 2px gap at the screen edge + 2px gap to windows above (--dock in style.css)
+  const h = dockH + PANEL_SPACE;
+  return { x: area.x, width: area.width, height: h, y: s.edge === 'top' ? area.y : area.y + area.height - h, dockH, display: d };
+}
+function placeWindow() {
+  if (!win) return;
+  const g = geometry();
+  win.setBounds({ x: g.x, y: g.y, width: g.width, height: g.height });
+  // Reserve screen space so maximized windows stop at the dock (helper subtracts the hidden taskbar's own strip).
+  const key = hideTaskbarOn() ? `${settings().edge}:${g.dockH}` : 'none';
+  if (!helper || key === lastBar) return;
+  lastBar = key;
+  if (key === 'none') hcall('appbarRemove').catch(() => {});
+  else hcall('appbar', { hwnd: win.getNativeWindowHandle().readBigUInt64LE().toString(), edge: settings().edge, height: Math.round(g.dockH * g.display.scaleFactor) })
+    .then(r => process.env.NIMBAR_DEBUG && console.log('appbar', JSON.stringify(r))).catch(e => console.warn('appbar', e.message));
+}
+let lastBar = null;
+function createWindow() {
+  win = new BrowserWindow({
+    transparent: true, frame: false, resizable: false, movable: false, skipTaskbar: true, alwaysOnTop: true,
+    hasShadow: false, show: false, title: 'nimbar', backgroundColor: '#00000000',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
+  });
+  win.setAlwaysOnTop(true, 'pop-up-menu');
+  win.setIgnoreMouseEvents(true, { forward: true });
+  placeWindow();
+  setTimeout(placeWindow, 1500); // helper may start after the window; register the AppBar once it is up
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.once('ready-to-show', () => { win.showInactive(); if (process.env.NIMBAR_DEBUG) console.log('shown', win.isVisible(), JSON.stringify(win.getBounds()), 'hwnd', win.getNativeWindowHandle().readBigUInt64LE().toString()); });  win.on('blur', () => win.webContents.send('blur'));
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', e => e.preventDefault());
+  // restoring the taskbar on quit fires display-metrics-changed after the window is gone
+  win.on('closed', () => { win = null; });
+  screen.on('display-metrics-changed', placeWindow);
+  screen.on('display-added', placeWindow);
+  screen.on('display-removed', placeWindow);
+}
+
+// ---------- system stats ----------
+let prevCpu = os.cpus();
+function cpuLoad() {
+  const now = os.cpus();
+  let idle = 0, total = 0;
+  now.forEach((c, i) => {
+    const p = prevCpu[i]?.times || c.times;
+    const t = k => c.times[k] - p[k];
+    const tot = t('user') + t('nice') + t('sys') + t('idle') + t('irq');
+    idle += t('idle'); total += tot;
+  });
+  prevCpu = now;
+  return total > 0 ? Math.round((1 - idle / total) * 100) : 0;
+}
+
+// ---------- IPC ----------
+const HELPER_BLOCK = new Set(['taskbar', 'appbar', 'appbarRemove']);
+function getSecret(k) {
+  const v = secrets[k];
+  if (!v) return null;
+  try { return safeStorage.decryptString(Buffer.from(v, 'base64')); } catch { return null; }
+}
+const iconCache = new Map();
+
+ipcMain.handle('store:get', () => ({ ...store, screen: undefined }));
+ipcMain.handle('store:set', (_, k, v) => {
+  if (k === 'screen') return false; // owned by the main process
+  store[k] = v; saveStore();
+  if (k === 'settings') {
+    applyTaskbar(); placeWindow();
+    applyLogin(); // fixed Run-key name 'nimbar', so build/installer.nsh can remove it
+  }
+  return true;
+});
+ipcMain.handle('screen:get', () => store.screen || {});
+ipcMain.handle('secret:list', () => Object.keys(secrets));
+ipcMain.handle('secret:set', (_, k, v) => {
+  if (!/^[\w.-]+$/.test(k)) throw new Error('bad key name');
+  if (v) secrets[k] = safeStorage.encryptString(String(v)).toString('base64'); else delete secrets[k];
+  writeJsonAtomic(SECRETS, secrets);
+  return Object.keys(secrets);
+});
+ipcMain.handle('http', async (_, req) => {
+  const url = new URL(req.url);
+  if (url.protocol !== 'https:') throw new Error('only https URLs');
+  const subst = s => secretsLib.substitute(s, url.hostname, getSecret);
+  const headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k, subst(v)]));
+  const r = await fetch(subst(req.url), { method: req.method || 'GET', headers, body: subst(req.body), signal: AbortSignal.timeout(15000) });
+  return { status: r.status, ok: r.ok, text: await r.text() };
+});
+ipcMain.handle('helper', (_, cmd, args) => {
+  if (HELPER_BLOCK.has(cmd)) throw new Error('not allowed');
+  return hcall(cmd, args);
+});
+ipcMain.handle('sys', () => {
+  let disk = null;
+  try { const s = fs.statfsSync(process.env.SystemDrive ? process.env.SystemDrive + '\\' : 'C:\\'); disk = { total: s.blocks * s.bsize, free: s.bavail * s.bsize }; } catch {}
+  return { cpu: cpuLoad(), mem: { total: os.totalmem(), free: os.freemem() }, disk, uptime: os.uptime(), cores: os.cpus().length };
+});
+ipcMain.handle('open', (_, target) => {
+  if (/^(https?|mailto|ms-settings|ms-screenclip|ms-actioncenter|shell|whatsapp):/i.test(target)) return shell.openExternal(target);
+  if (/^[a-z]:\\|^\\\\/i.test(target)) return shell.openPath(target);
+  // management consoles need ShellExecute: it shows the UAC prompt, a plain spawn fails with "elevation required"
+  if (/^\w+\.msc$/i.test(target)) return shell.openPath(path.join(process.env.windir || 'C:\\Windows', 'System32', target));
+  // bare program name from the Commands widget, e.g. "notepad" or "taskmgr"; a command with arguments
+  // (shutdown, the elevated-terminal launcher) is a console tool, so its window stays hidden
+  const [cmd, ...args] = target.trim().split(/\s+/);
+  const p = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: args.length > 0 });
+  p.on('error', () => {}); p.unref();
+  return '';
+});
+// Some exes carry no icon of their own (Task Manager sets its icon at runtime): Windows then hands back the generic
+// "application" icon. Spot it by comparing with an empty .exe, so the caller falls back to the window's own icon.
+let genericIcon; // the promise itself is kept, so parallel first calls share one temp file
+const generic = () => genericIcon ??= (async () => {
+  const f = path.join(app.getPath('temp'), 'nimbar-noicon.exe');
+  try { fs.writeFileSync(f, ''); return (await app.getFileIcon(f, { size: 'large' })).toDataURL(); } catch { return null; } finally { fs.rmSync(f, { force: true }); }
+})();
+ipcMain.handle('icon', async (_, p) => {
+  if (!p) return null;
+  if (!iconCache.has(p)) {
+    const u = await app.getFileIcon(p, { size: 'large' }).then(i => i.toDataURL()).catch(() => null);
+    iconCache.set(p, u && u !== await generic() ? u : null);
+  }
+  return iconCache.get(p);
+});
+ipcMain.handle('recent', () => {
+  const dir = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Recent');
+  try {
+    return fs.readdirSync(dir).filter(f => f.endsWith('.lnk'))
+      .map(f => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t).slice(0, 14)
+      .map(({ f, t }) => { let target = null; try { target = shell.readShortcutLink(path.join(dir, f)).target; } catch {} return { name: f.replace(/\.lnk$/, ''), target, time: t }; })
+      .filter(x => x.target);
+  } catch { return []; }
+});
+ipcMain.handle('pick', async (_, kind) => {
+  const opts = kind === 'folder'
+    ? { properties: ['openDirectory'] }
+    : { properties: ['openFile'], filters: [{ name: 'Programy i skróty', extensions: ['exe', 'lnk', 'url', 'bat', 'cmd'] }] };
+  const r = await dialog.showOpenDialog(win, opts);
+  return r.canceled ? null : r.filePaths[0];
+});
+ipcMain.handle('images', (_, dir) => {
+  const dirs = dir ? [dir] : [path.join(os.homedir(), 'Pictures'), 'C:\\Windows\\Web\\Wallpaper'];
+  const out = [];
+  const walk = (d, depth) => {
+    let ents = []; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory() && depth < 2) walk(p, depth + 1);
+      else if (/\.(jpe?g|png|bmp|webp)$/i.test(e.name)) out.push(p);
+      if (out.length >= 60) return;
+    }
+  };
+  dirs.forEach(d => walk(d, 0));
+  return out;
+});
+ipcMain.handle('ai', (_, kind) => aiLocal.read(kind));
+// window thumbnails for the taskbar-style peek, captured by the helper ({hwnd: dataUrl}). Minimized windows have none.
+ipcMain.handle('thumbs', (_, hwnds) => hcall('thumbs', { hwnds: (hwnds || []).map(String) }));
+// apps pinned to the Windows taskbar, used as the dock's default pins. The File Explorer pin is a shell item with no
+// target, so it maps to explorer.exe. shortcut: Store (UWP) pins live in a binary registry blob and are skipped.
+ipcMain.handle('taskbarPins', () => {
+  const dir = path.join(process.env.APPDATA || '', 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'TaskBar');
+  let files; try { files = fs.readdirSync(dir).filter(f => /\.lnk$/i.test(f)); } catch { return []; }
+  return files.map(f => {
+    const lnk = path.join(dir, f);
+    let target = ''; try { target = shell.readShortcutLink(lnk).target; } catch {}
+    if (target) return target;
+    return /^(file explorer|eksplorator)/i.test(f) ? path.join(process.env.WINDIR || 'C:\\Windows', 'explorer.exe') : lnk;
+  });
+});
+ipcMain.handle('dock', (_, what, v) => {
+  if (what === 'interactive') win.setIgnoreMouseEvents(!v, { forward: true });
+  if (what === 'focus') win.focus();
+  if (what === 'quit') app.quit();
+  return true;
+});
+ipcMain.handle('info', () => ({ version: app.getVersion(), keepTaskbar: KEEP_TASKBAR, dataDir: DATA }));
+
+// unpackaged, the exe is electron.exe and needs the app folder as its argument
+const applyLogin = () => app.setLoginItemSettings({ openAtLogin: !!settings().login, name: 'nimbar', path: process.execPath, args: app.isPackaged ? [] : [path.resolve(__dirname)] });
+// re-applied at start: an older uninstaller run during an update removes the Run entry
+app.whenReady().then(() => { if (app.isPackaged) applyLogin(); startHelper(); createWindow(); });
+app.on('second-instance', () => win?.showInactive());
+app.on('before-quit', () => {
+  quitting = true;
+  clearTimeout(saveTimer);
+  try { writeJsonAtomic(STORE, store); } catch {}
+  if (helper) { try { helper.stdin.end(); } catch {} } // helper restores the taskbar on stdin close
+});
+app.on('window-all-closed', () => app.quit());
