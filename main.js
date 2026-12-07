@@ -341,7 +341,16 @@ ipcMain.handle('update:install', async () => {
   const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; `
     + `(Start-Process -FilePath ${q(file)} -ArgumentList '/S','--updated','--force-run' -PassThru).WaitForExit(); Start-Sleep -Seconds 3; `
     + `if (-not (Get-Process nimbar -ErrorAction SilentlyContinue)) { Start-Process -FilePath ${q(process.execPath)} }`;
-  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  // nimbar can run in a job object that kills its children when it quits (seen when Explorer starts it through DCOM), which
+  // killed this script before the installer ran. WMI creates the script outside that job; nimbar quits once WMI has it running.
+  const inner = Buffer.from(ps, 'utf16le').toString('base64');
+  const launch = `$s = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }; `
+    + `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${inner}'; ProcessStartupInformation = $s }; exit $r.ReturnValue`;
+  const code = await new Promise(res => {
+    const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', launch], { stdio: 'ignore', windowsHide: true });
+    p.on('exit', res); p.on('error', () => res(-1));
+  });
+  if (code !== 0) return { error: 'Nie udało się uruchomić instalatora' };
   setTimeout(() => app.quit(), 300);
   return { ok: true };
 });
