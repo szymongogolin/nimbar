@@ -103,6 +103,7 @@ static class Helper
             case "procs": return await TopProcs();
             case "temp": return Temperature();
             case "net": return NetRate();
+            case "link": return Link();
             case "media": return await Media();
             case "mediaCmd": return await MediaCmd(a["action"]!.ToString());
             case "volume": return Volume(DataFlow.Render, a);
@@ -618,6 +619,19 @@ static class Helper
     }
 
     static long prevRx, prevTx; static DateTime prevNet;
+    // how this PC is online: "ethernet" wins over "wifi" (like the Windows tray); virtual adapters (Hyper-V, VPN) have no gateway
+    static string Link()
+    {
+        string link = null;
+        foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (n.OperationalStatus != OperationalStatus.Up || !n.GetIPProperties().GatewayAddresses.Any(g => !g.Address.Equals(System.Net.IPAddress.Any))) continue;
+            if (n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211) link ??= "wifi";
+            else if (n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.FastEthernetT or NetworkInterfaceType.FastEthernetFx
+                     && !n.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase)) return "ethernet";
+        }
+        return link;
+    }
     static object NetRate()
     {
         long rx = 0, tx = 0;

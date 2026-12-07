@@ -14,7 +14,7 @@
     audio: { device: 'a', name: 'Głośniki', level: .45, mute: false, devices: [{ id: 'a', name: 'Głośniki (Realtek)' }, { id: 'b', name: 'Słuchawki (USB)' }],
       apps: [{ key: 'C:\\spotify.exe', name: 'Spotify', path: 'C:\\spotify.exe', level: .8, mute: false }, { key: 'C:\\chrome.exe', name: 'Google Chrome', path: 'C:\\chrome.exe', level: 1, mute: true }, { key: 'system', name: 'Dźwięki systemowe', level: .5, mute: false }] },
     mic: { name: 'Mikrofon', level: 1, mute: false },
-    radios: [{ kind: 'WiFi', name: 'Wi-Fi', on: true }, { kind: 'Bluetooth', name: 'Bluetooth', on: false }],
+    radios: [{ kind: 'WiFi', name: 'Wi-Fi', on: true }, { kind: 'Bluetooth', name: 'Bluetooth', on: false }], link: 'ethernet',
     media: { title: 'Midnight City', artist: 'M83', album: 'Hurry Up', playing: true, position: 80, duration: 243 }, recycle: { items: 12, bytes: 3.4e8 },
   };
   window.api = {

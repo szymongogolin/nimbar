@@ -96,6 +96,8 @@ document.addEventListener('mouseover', e => {
   clearTimeout(peekTimer);
   if (dragApp?.live) return;
   if (e.target.closest?.('#menu.peek')) return;
+  // a right-click menu (or the tray panel) shares #menu with the peek: hovering an app must not replace it
+  if (!$('#menu').hidden && !$('#menu').classList.contains('peek')) return;
   const b = e.target.closest?.('.apps .app[data-path]'), open = !$('#menu').hidden && $('#menu').classList.contains('peek');
   if (!b) { if (open) peekTimer = setTimeout(() => { peekFor = null; hideMenu(); }, 150); return; }
   if (open && b.dataset.path === peekFor) return;

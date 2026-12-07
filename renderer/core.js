@@ -180,7 +180,10 @@ function removeWidget(uid) {
 const panel = () => $('#panel');
 const SPECIAL = { __picker: () => pickerHtml(), __settings: () => settingsHtml() };
 
+// the − buttons belong to the widget picker: they go whenever another panel replaces it or it closes
+function endPicking() { if (picking) { picking = false; inst.forEach(renderTile); } }
 function openPanel(key, anchor) {
+  if (key !== '__picker') endPicking();
   panelKey = key;
   const p = panel();
   p.className = key.startsWith('__') ? 'wide' : '';
@@ -193,7 +196,7 @@ function openPanel(key, anchor) {
   api.dock('focus');
 }
 function closePanel() {
-  if (panelKey === '__picker') { picking = false; inst.forEach(renderTile); }
+  endPicking();
   panelKey = null;
   panel().hidden = true;
   panel().innerHTML = '';
@@ -250,7 +253,7 @@ function pickerHtml() {
 }
 
 // ---------- settings ----------
-const THEMES = [['black', 'Czarny'], ['white', 'Biały'], ['glass', 'Liquid Glass'], ['ios', 'iOS Glass'], ['midnight', 'Midnight']];
+const THEMES = [['black', 'Czarny'], ['white', 'Biały'], ['glass', 'Liquid Glass'], ['ios', 'iOS Glass'], ['midnight', 'Midnight'], ['clear', 'Przezroczysty']];
 let info = {};
 function settingsHtml() {
   const s = S.settings;

@@ -30,6 +30,7 @@ h4 { margin: 14px 0 6px; font-weight: 600; font-size: 12px; color: var(--muted);
 .theme-ios { --bg: none; --fg: #111; --muted: #555; --line: rgba(0,0,0,.08); --tile: rgba(255,255,255,.25); --tile-hi: rgba(255,255,255,.6); --accent: #007aff; --on-accent: #fff; --panel: rgba(244,244,248,.96); --shadow: 0 12px 30px rgba(0,0,0,.22), inset 0 1px 0 rgba(255,255,255,.9);
   --glass-tint: linear-gradient(180deg, rgba(255,255,255,.34), rgba(255,255,255,.2)); --glass-text: 0 0 2px rgba(255,255,255,.7); }
 .theme-midnight { --bg: rgba(10,14,36,.94); --fg: #e6e9ff; --muted: #8c93c0; --line: rgba(140,150,255,.14); --tile: rgba(120,130,255,.08); --tile-hi: rgba(120,130,255,.16); --accent: #9aa6ff; --on-accent: #0a0e24; --panel: rgba(14,18,44,.97); --shadow: 0 10px 34px rgba(0,0,10,.6); }
+.theme-clear { --bg: transparent; --fg: #fff; --muted: rgba(255,255,255,.78); --line: rgba(255,255,255,.18); --tile: transparent; --tile-hi: rgba(255,255,255,.24); --accent: #8fd3ff; --on-accent: #002033; --panel: linear-gradient(180deg, rgba(58,62,76,.92), rgba(30,32,42,.95)); --shadow: 0 12px 36px rgba(0,0,0,.4); }
 body { --warn: #f5b041; --bad: #ff6b6b; --good: #4cd28a; }
 /* --dock = --h + 12 (2px gap at the screen edge + 2px gap above + 2x4px padding); keep in sync with SIZES in main.js */
 .size-S { --h: 30px; --u: 44px; --dock: 42px; font-size: 11px; }
@@ -43,7 +44,11 @@ body { --warn: #f5b041; --bad: #ff6b6b; --good: #4cd28a; }
    only a faint tint, specular rims and a text halo for legibility are drawn */
 .theme-glass, .theme-ios { --r: calc(var(--h) / 2); }
 /* native dropdown lists follow the theme instead of white text on a white system list */
-.theme-black, .theme-glass, .theme-midnight { color-scheme: dark; }
+.theme-black, .theme-glass, .theme-midnight, .theme-clear { color-scheme: dark; }
+/* fully transparent: no dock, tile or hover background and no outlines; only the active/hovered app square stays.
+   A text halo keeps the widgets legible on any wallpaper. Cards and menus keep their panel so they stay readable. */
+.theme-clear #dock { background: none; box-shadow: none; text-shadow: 0 0 2px rgba(0,0,0,.8), 0 1px 3px rgba(0,0,0,.6); }
+.theme-clear .w, .theme-clear .w:hover { background: none; box-shadow: none; }
 .theme-white, .theme-ios { color-scheme: light; }
 select option { background: Canvas; color: CanvasText; }
 .theme-glass :is(#dock, #menu.tray), .theme-ios :is(#dock, #menu.tray) { background: var(--glass-tint); text-shadow: var(--glass-text);

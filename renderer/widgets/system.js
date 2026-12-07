@@ -1,5 +1,7 @@
 // System: 23 widgets fed by four shared sources (sys stats, processes, helper reads, battery).
 const ICONS = {
+  // Windows 11's wired-network icon: a monitor with the cable plugged in below
+  ethernet: '<rect x="3" y="3" width="18" height="12" rx="1.5"/><path d="M12 15v3M8.5 21v-3h7v3"/>',
   wifi: '<path d="M2 9a14 14 0 0 1 20 0M5 12.5a9.5 9.5 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/>',
   bt: '<path d="M7 7l10 10-5 5V2l5 5L7 17"/>',
   plane: '<path d="M2 16l20-6-20-6 4 6zM6 10h8"/>',
@@ -149,9 +151,10 @@ battDef('battery-gauge', 'Bateria – wskaźnik paliwa', 'Samochodowy wskaźnik 
   d => { const a = (-90 + d.pct * 1.8) * Math.PI / 180; return `<svg width="44" height="28" viewBox="0 0 44 28"><path d="M4 24a18 18 0 0 1 36 0" fill="none" stroke="var(--line)" stroke-width="4"/><text x="2" y="28" font-size="7" fill="var(--bad)">E</text><text x="37" y="28" font-size="7" fill="var(--muted)">F</text><line x1="22" y1="24" x2="${22 + Math.sin(a) * 15}" y2="${24 - Math.cos(a) * 15}" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/></svg>`; });
 
 def({ id: 'quick-toggles', cat: 'System', name: 'Szybkie przełączniki', desc: 'Wi-Fi, Bluetooth, hotspot i tryb samolotowy.', w: 1, every: 10000,
-  data: () => api.helper('radios'),
-  tile: d => `<span style="opacity:${(Array.isArray(d) ? d : []).some(r => r.kind === 'WiFi' && r.on) ? 1 : .35}">${icon('wifi', 18)}</span>`, // the rest lives in the card
-  card: d => `<div class="dial">${(Array.isArray(d) ? d : []).map(r => `<button data-act="radio" data-kind="${esc(r.kind)}" data-on="${!r.on}" class="${r.on ? 'on' : ''}">${icon(r.kind === 'Bluetooth' ? 'bt' : 'wifi')}<span>${esc(r.name)}</span></button>`).join('')}
+  data: async () => { const [r, link] = await Promise.all([api.helper('radios'), api.helper('link').catch(() => null)]); return { radios: Array.isArray(r) ? r : [], link }; },
+  tile: d => d.link === 'ethernet' ? icon('ethernet', 18) // on a cable the tile shows the wired icon, as the Windows tray does
+    : `<span style="opacity:${(d.radios || []).some(r => r.kind === 'WiFi' && r.on) ? 1 : .35}">${icon('wifi', 18)}</span>`, // the rest lives in the card
+  card: d => `<div class="dial">${(d.radios || []).map(r => `<button data-act="radio" data-kind="${esc(r.kind)}" data-on="${!r.on}" class="${r.on ? 'on' : ''}">${icon(r.kind === 'Bluetooth' ? 'bt' : 'wifi')}<span>${esc(r.name)}</span></button>`).join('')}
     <button data-act="settings" data-uri="ms-settings:network-mobilehotspot">${icon('hotspot')}<span>Hotspot</span></button><button data-act="settings" data-uri="ms-settings:network-airplanemode">${icon('plane')}<span>Tryb samolotowy</span></button></div>`,
   act: {
     radio: async (ctx, el) => { await api.helper('radios', { kind: el.dataset.kind, on: el.dataset.on === 'true' }); ctx.refresh(); },
