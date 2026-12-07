@@ -80,7 +80,7 @@ static class Helper
         HideTaskbar = false; // first, so the tick loop cannot hide the taskbar again while we exit
         try { ApplyTaskbar(false); } catch { }
         try { RemoveAppBars(); } catch { }
-        try { var h = FindWindow(OverflowCls, null); if (h != IntPtr.Zero) Ghost(h, false); } catch { } // the real flyout is visible again
+        try { var h = FindOverflow(); if (h != IntPtr.Zero) Ghost(h, false); } catch { } // the real flyout is visible again
         try { Ghost(FindWindow("Shell_TrayWnd", null), false); } catch { } // and the taskbar, if we quit while it was shown for a tray read
     }
 
@@ -137,6 +137,8 @@ static class Helper
     // The dock draws its own panel, but the Windows 11 overflow flyout stays the source of the icons and the click
     // target: it is kept invisible and click-through (layered, alpha 0) and driven through UI Automation.
     const string OverflowCls = "TopLevelWindowForOverflowXamlIsland";
+    // FindWindow misses this window on newer Windows 11 builds (26300), EnumWindows still lists it
+    static IntPtr FindOverflow() { var r = IntPtr.Zero; EnumWindows((h, _) => { if (ClassName(h) != OverflowCls) return true; r = h; return false; }, IntPtr.Zero); return r; }
     static void Ghost(IntPtr h, bool on)
     {
         long ex = GetWindowLongPtr(h, -20).ToInt64();
@@ -145,18 +147,65 @@ static class Helper
     }
     static async Task<IntPtr> OpenOverflow()
     {
-        var h = FindWindow(OverflowCls, null);
+        var h = FindOverflow();
         if (h != IntPtr.Zero) { Ghost(h, true); if (IsWindowVisible(h)) return h; }
-        SendKeys("win+b"); await Task.Delay(120); SendKeys("enter"); // focus the (hidden) taskbar's tray, open its chevron
+        return await ToggleOverflow(true);
+    }
+    // Presses the "Show hidden icons" button through UI Automation on the transparent taskbar. Win+B, Enter did it before,
+    // but that also brought up the taskbar on other monitors and left the button's tooltip in the corner. Closing goes
+    // through the same button: hiding the flyout window leaves Explorer thinking it is open.
+    static Task<IntPtr> ToggleOverflow(bool open) => WithBar(async t =>
+    {
+        var b = await Chevron(t);
+        if (b == null) return IntPtr.Zero;
+        ((InvokePattern)b.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        _ = HideTooltips(t);
         for (int i = 0; i < 60; i++)
         {
             await Task.Delay(25);
-            h = FindWindow(OverflowCls, null);
+            var h = FindOverflow();
             if (h == IntPtr.Zero) continue;
             Ghost(h, true); // the window is created on first use, so it can flash once after Explorer starts
-            if (IsWindowVisible(h)) return h;
+            if (IsWindowVisible(h) == open) return h;
         }
+        if (open) ((InvokePattern)b.GetCurrentPattern(InvokePattern.Pattern)).Invoke(); // not the chevron after all: close what it opened
         return IntPtr.Zero;
+    });
+    // The invoked button takes keyboard focus, so Explorer shows its tooltip ("Show hidden icons") and that of the first
+    // flyout icon up to ~1 s later, and the button's one stays on screen. Hidden for 2 s; they do not come back.
+    // shortcut: told apart from Explorer's menus by height only (tooltips are ~52 px), a class check if menus get hit.
+    static async Task HideTooltips(IntPtr t)
+    {
+        GetWindowThreadProcessId(t, out var shell);
+        for (int i = 0; i < 70; i++)
+        {
+            EnumWindows((h, _) =>
+            {
+                if (!IsWindowVisible(h) || ClassName(h) != "Xaml_WindowedPopupClass") return true;
+                GetWindowThreadProcessId(h, out var pid);
+                if (pid == shell && GetWindowRect(h, out var r) && r.Bottom - r.Top < 80) ShowWindow(h, 0);
+                return true;
+            }, IntPtr.Zero);
+            await Task.Delay(30);
+        }
+    }
+    // The chevron shares its AutomationId with the clock, network and language buttons and its name is localized, so it is
+    // told apart by place: the leftmost of them, left of the app icons. shortcut: assumes a left-to-right taskbar.
+    static async Task<AutomationElement> Chevron(IntPtr t)
+    {
+        for (int i = 0; i < 30; i++)
+        {
+            var root = AutomationElement.FromHandle(t);
+            var sys = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "SystemTrayIcon")).Cast<AutomationElement>().ToList();
+            if (sys.Count > 0)
+            {
+                var b = sys.OrderBy(e => e.Current.BoundingRectangle.X).First();
+                var icons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "NotifyItemIcon")).Cast<AutomationElement>();
+                return icons.Any(e => e.Current.BoundingRectangle.X < b.Current.BoundingRectangle.X) ? null : b;
+            }
+            await Task.Delay(25);
+        }
+        return null;
     }
     static async Task<List<AutomationElement>> TrayButtons(IntPtr h, int tries = 20)
     {
@@ -169,18 +218,27 @@ static class Helper
         }
         return new();
     }
-    static void CloseOverflow(IntPtr h) { if (ClassName(GetForegroundWindow()) == OverflowCls) SendKeys("esc"); } // only when it has the keyboard
+    static async Task CloseOverflow(IntPtr h) { if (IsWindowVisible(h)) await ToggleOverflow(false); }
+    // reads and clicks of the flyout take turns, so a click never lands while a read is still closing it
+    static readonly SemaphoreSlim TrayLock = new(1, 1);
     static async Task<object> TrayItems()
     {
-        // pinned icons first (they sit next to the clock on the Windows taskbar), then the hidden ones
-        var items = await BarItems();
-        var h = await OpenOverflow();
-        if (h == IntPtr.Zero) return items;
-        var btns = await TrayButtons(h);
-        await Task.Delay(120); // icons are drawn a frame after the buttons exist
-        items.AddRange(Snap(h, btns, false));
-        CloseOverflow(h);
-        return items;
+        await TrayLock.WaitAsync();
+        bool closing = false;
+        try
+        {
+            // pinned icons first (they sit next to the clock on the Windows taskbar), then the hidden ones
+            var items = await BarItems();
+            var h = await OpenOverflow();
+            if (h == IntPtr.Zero) return items;
+            var btns = await TrayButtons(h);
+            await Task.Delay(120); // icons are drawn a frame after the buttons exist
+            items.AddRange(Snap(h, btns, false));
+            closing = true;
+            _ = Task.Run(async () => { try { await CloseOverflow(h); } catch { } finally { TrayLock.Release(); } }); // the panel need not wait for it (~0.25 s)
+            return items;
+        }
+        finally { if (!closing) TrayLock.Release(); }
     }
     // ---------- pinned tray icons ----------
     // Icons the user pinned to the taskbar live in the taskbar itself, not in the overflow flyout. A hidden taskbar builds
@@ -219,15 +277,22 @@ static class Helper
         if (t == IntPtr.Zero) return default;
         await BarLock.WaitAsync();
         bool hidden = !IsWindowVisible(t);
-        long ex = GetWindowLongPtr(t, -20).ToInt64();
+        // Explorer shows the other monitors' taskbars along with the main one, so they are made transparent too
+        var bars = Taskbars().Select(b => (b, ex: GetWindowLongPtr(b, -20).ToInt64())).ToList();
         try
         {
-            if (hidden) { BarPeek = true; Ghost(t, true); ShowWindow(t, 8); } // SW_SHOWNA
+            if (hidden) { BarPeek = true; foreach (var (b, _) in bars) Ghost(b, true); ShowWindow(t, 8); } // SW_SHOWNA
             return await f(t);
         }
         finally
         {
-            if (hidden) { ShowWindow(t, 0); SetWindowLongPtr(t, -20, new IntPtr(ex)); BarPeek = false; }
+            if (hidden)
+            {
+                ShowWindow(t, 0);
+                if (HideTaskbar) ApplyTaskbar(true); // the secondary ones too, before they turn opaque again
+                foreach (var (b, ex) in bars) SetWindowLongPtr(b, -20, new IntPtr(ex));
+                BarPeek = false;
+            }
             BarLock.Release();
         }
     }
@@ -299,11 +364,16 @@ static class Helper
     // (UIA Invoke and the menu key were tried: the XAML tray ignores the menu key.)
     static async Task<object> TrayClick(int i, string name, bool right)
     {
+        await TrayLock.WaitAsync();
+        try { return await TrayClickLocked(i, name, right); } finally { TrayLock.Release(); }
+    }
+    static async Task<object> TrayClickLocked(int i, string name, bool right)
+    {
         var h = await OpenOverflow();
         if (h == IntPtr.Zero) return false;
         var btns = await TrayButtons(h);
         var b = FindIcon(btns, i, name);
-        if (b == null) { CloseOverflow(h); return false; }
+        if (b == null) { await CloseOverflow(h); return false; }
         GetCursorPos(out var c);
         GetWindowRect(h, out var wr);
         var r = b.Current.BoundingRectangle;
