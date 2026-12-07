@@ -158,6 +158,7 @@ select option { background: Canvas; color: CanvasText; }
 #menu.tray img { -webkit-user-drag: none; }
 .tray-ghost { position: fixed; left: -10px; top: -10px; z-index: 100; pointer-events: none; opacity: .85; }
 .w-tray-icon { display: grid; place-items: center; }
+.w-tray.drop-in, #menu.tray.drop-in { outline: 2px solid var(--accent); outline-offset: -2px; }
 .theme-glass #menu.tray, .theme-ios #menu.tray { border-color: transparent; }
 #menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
 #toasts { position: fixed; left: 0; right: 0; margin: auto; width: 380px; display: flex; flex-direction: column; gap: 8px; }

@@ -157,6 +157,29 @@ document.addEventListener('pointerup', e => {
   persist('cfg'); persist('widgets'); rebuildDock();
   hideMenu();
 });
+// ...and back: a docked tray icon dropped on the tray tile or into the open tray panel returns to the tray.
+// Capture phase, so the dock's own reorder handlers (core.js) never see these drags.
+const trayTarget = e => $('.w.dragging.w-tray-icon') && e.target.closest?.('.w-tray, #menu.tray:not([hidden])');
+let trayOver = null;
+const trayHover = el => { if (el !== trayOver) { trayOver?.classList.remove('drop-in'); el?.classList.add('drop-in'); trayOver = el; } };
+document.addEventListener('dragover', e => {
+  const t = trayTarget(e);
+  trayHover(t || null);
+  if (t) { e.preventDefault(); e.stopPropagation(); }
+}, true);
+document.addEventListener('dragend', () => trayHover(null), true);
+document.addEventListener('drop', e => {
+  const t = trayTarget(e);
+  if (!t) return;
+  e.preventDefault(); e.stopPropagation();
+  trayHover(null);
+  const uid = $('.w.dragging').dataset.uid;
+  setTimeout(() => { // after dragend, which core.js still needs the tile for
+    removeWidget(uid);
+    const m = $('#menu'), tile = $('.w-tray');
+    if (!m.hidden && m.classList.contains('tray') && tile && trayCache) trayShow(tile, trayCache); // the icon shows up in the panel again
+  });
+}, true);
 def({ id: 'language', cat: 'System', name: 'Język', desc: 'Bieżący układ klawiatury; kliknij, by przełączyć.', w: 1, every: 2000,
   data: () => api.helper('layout'), click: async ctx => { await keys('win+space'); setTimeout(ctx.refresh, 600); },
   tile: d => `<b style="font-size:1.2em">${esc(d.code || '–')}</b>` });
