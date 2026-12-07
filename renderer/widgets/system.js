@@ -42,7 +42,7 @@ def({ id: 'top-ram', cat: 'System', name: 'Top RAM', desc: 'Trzy aplikacje zajmu
   data: procs, click: taskmgr,
   tile: d => (d.ram || []).slice(0, 3).map(p => ui.stack(fmt.bytes(p.bytes), esc(p.name).slice(0, 10))).join('') });
 
-def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ukryte ikony zasobnika, jedno kliknięcie dalej.', w: 1, preview: true,
+def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ikony zasobnika (przypięte i ukryte), jedno kliknięcie dalej.', w: 1, preview: true,
   // our own glass panel; the helper reads the icons from the (invisible) Windows flyout and forwards clicks to it.
   // Reading takes ~0.4 s, so the panel opens at once with the last icons and refreshes them in the background.
   click: async ctx => {
@@ -63,7 +63,7 @@ function trayShow(el, items) {
   const m = $('#menu'), r = el.getBoundingClientRect(), top = S.settings.edge === 'top';
   showMenu(0, top ? r.bottom + 10 : r.top - 10, items.length
     ? items.map((it, i) => [`<img src="${it.icon || ''}" alt="${esc(it.name)}" title="${esc(it.name)}">`, () => trayClick(i, false)])
-    : [['<span class="muted">Brak ukrytych ikon</span>', hideMenu]], 'tray');
+    : [['<span class="muted">Brak ikon w zasobniku</span>', hideMenu]], 'tray');
   m.style.left = clamp(r.left + r.width / 2 - m.offsetWidth / 2, 4, innerWidth - m.offsetWidth - 4) + 'px';
   m.querySelectorAll('img').forEach(im => im.decode().then(() => { im.style.width = im.naturalWidth / devicePixelRatio + 'px'; }).catch(() => {})); // 1:1 physical pixels, crisp
   m._tray = items;
@@ -76,7 +76,9 @@ async function trayClick(i, right) {
   m._keep = true;
   trayWatch = { at: Infinity }; // pending: also stops a finishing refresh from dropping _keep
   await trayLoad; // both drive the same Windows flyout
-  await api.helper('trayClick', { i, name: it.name, right }).catch(() => {});
+  // pinned icons (bar) come first; each group is indexed on its own in the helper
+  const idx = it.bar ? i : i - m._tray.filter(x => x.bar).length;
+  await api.helper('trayClick', { i: idx, name: it.name, right, bar: !!it.bar }).catch(() => {});
   trayWatch = { at: Date.now(), base: undefined };
 }
 

@@ -57,6 +57,11 @@ select option { background: Canvas; color: CanvasText; }
 .w:has(.apps):hover { background: transparent !important; box-shadow: none !important; } /* icons zoom instead */
 .theme-glass .w:hover, .theme-ios .w:hover { background: rgba(255,255,255,.12); box-shadow: inset 0 1px 0 rgba(255,255,255,.4), inset 0 -1px 0 rgba(255,255,255,.12); }
 .edge-bottom #dock { bottom: 2px; }
+/* fullscreen video or game: the dock fades and sinks out of the way before main.js hides the window, and back after */
+#dock { transition: opacity .18s ease, translate .18s ease; }
+.fs-out #dock { opacity: 0; translate: 0 12px; }
+.fs-out .edge-top #dock { translate: 0 -12px; }
+@media (prefers-reduced-motion: reduce) { #dock { transition: none; } }
 .edge-top #dock { top: 2px; }
 #items { display: flex; gap: var(--gap); overflow-x: auto; scrollbar-width: none; }
 .w { position: relative; flex: none; height: var(--h); width: calc(var(--u) * var(--w)); border-radius: var(--r); background: var(--tile); display: flex; align-items: center; justify-content: center; gap: 5px; padding: 0 6px; overflow: hidden; cursor: pointer; transition: background .15s; white-space: nowrap; }

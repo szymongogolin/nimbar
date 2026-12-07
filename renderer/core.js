@@ -503,6 +503,8 @@ async function boot() {
   info = await api.info();
   api.on('update', pct => { if (!updState?.busy) return; updState.msg = `Pobieram… ${pct}%`; const m = $('#updMsg'); if (m) m.textContent = updState.msg; });
   api.on('store', takeStore);
+  // main.js fades the dock out before it hides the window for a fullscreen video or game, and back in after (style.css .fs-out)
+  api.on('fullscreen', on => { document.documentElement.classList.toggle('fs-out', on); if (on) { hideMenu(); closePanel(); } });
   applySettings();
   wire();
   rebuildDock();

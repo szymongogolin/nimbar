@@ -81,6 +81,7 @@ static class Helper
         try { ApplyTaskbar(false); } catch { }
         try { RemoveAppBars(); } catch { }
         try { var h = FindWindow(OverflowCls, null); if (h != IntPtr.Zero) Ghost(h, false); } catch { } // the real flyout is visible again
+        try { Ghost(FindWindow("Shell_TrayWnd", null), false); } catch { } // and the taskbar, if we quit while it was shown for a tray read
     }
 
     static async Task<object> Handle(string cmd, JsonObject a)
@@ -124,7 +125,9 @@ static class Helper
             case "wallpaper": return SystemParametersInfo(0x14, 0, a["path"]!.ToString(), 3);
             case "dnd": return Dnd(a["on"]?.GetValue<bool>());
             case "trayItems": return await TrayItems();
-            case "trayClick": return await TrayClick(a["i"]!.GetValue<int>(), a["name"]!.ToString(), a["right"]?.GetValue<bool>() ?? false);
+            case "trayClick": return a["bar"]?.GetValue<bool>() == true
+                    ? await BarClick(a["i"]!.GetValue<int>(), a["name"]!.ToString(), a["right"]?.GetValue<bool>() ?? false)
+                    : await TrayClick(a["i"]!.GetValue<int>(), a["name"]!.ToString(), a["right"]?.GetValue<bool>() ?? false);
             default: throw new Exception("unknown cmd " + cmd);
         }
     }
@@ -154,10 +157,10 @@ static class Helper
         }
         return IntPtr.Zero;
     }
-    static async Task<List<AutomationElement>> TrayButtons(IntPtr h)
+    static async Task<List<AutomationElement>> TrayButtons(IntPtr h, int tries = 20)
     {
         var cond = new PropertyCondition(AutomationElement.AutomationIdProperty, "NotifyItemIcon");
-        for (int i = 0; i < 20; i++)
+        for (int i = 0; i < tries; i++)
         {
             var c = AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants, cond).Cast<AutomationElement>().ToList();
             if (c.Count > 0) return c;
@@ -168,10 +171,75 @@ static class Helper
     static void CloseOverflow(IntPtr h) { if (ClassName(GetForegroundWindow()) == OverflowCls) SendKeys("esc"); } // only when it has the keyboard
     static async Task<object> TrayItems()
     {
+        // pinned icons first (they sit next to the clock on the Windows taskbar), then the hidden ones
+        var items = AnyPromoted() ? await WithBar(async t =>
+        {
+            var b = await TrayButtons(t, 30);
+            if (b.Count == 0) return new List<object>();
+            await Task.Delay(60); // icons are drawn a frame after the buttons exist
+            return Snap(t, b, true);
+        }) ?? new() : new List<object>();
         var h = await OpenOverflow();
-        if (h == IntPtr.Zero) return Array.Empty<object>();
+        if (h == IntPtr.Zero) return items;
         var btns = await TrayButtons(h);
         await Task.Delay(120); // icons are drawn a frame after the buttons exist
+        items.AddRange(Snap(h, btns, false));
+        CloseOverflow(h);
+        return items;
+    }
+    // ---------- pinned tray icons ----------
+    // Icons the user pinned to the taskbar live in the taskbar itself, not in the overflow flyout. A hidden taskbar builds
+    // no UI Automation tree, so it is shown for a moment fully transparent and click-through (alpha 0, like the flyout),
+    // read or clicked, then hidden again; the tick loop leaves it alone meanwhile. Moving the icons into the flyout
+    // instead (NotifyIconSettings IsPromoted) does not work: Explorer reads that only when it starts.
+    static volatile bool BarPeek;
+    static readonly SemaphoreSlim BarLock = new(1, 1);
+    static bool AnyPromoted()
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings");
+        if (k == null) return true; // older Windows: just look
+        foreach (var n in k.GetSubKeyNames()) { using var s = k.OpenSubKey(n); if (s?.GetValue("IsPromoted") is int v && v == 1) return true; }
+        return false;
+    }
+    static async Task<T> WithBar<T>(Func<IntPtr, Task<T>> f)
+    {
+        var t = FindWindow("Shell_TrayWnd", null);
+        if (t == IntPtr.Zero) return default;
+        await BarLock.WaitAsync();
+        bool hidden = !IsWindowVisible(t);
+        long ex = GetWindowLongPtr(t, -20).ToInt64();
+        try
+        {
+            if (hidden) { BarPeek = true; Ghost(t, true); ShowWindow(t, 8); } // SW_SHOWNA
+            return await f(t);
+        }
+        finally
+        {
+            if (hidden) { ShowWindow(t, 0); SetWindowLongPtr(t, -20, new IntPtr(ex)); BarPeek = false; }
+            BarLock.Release();
+        }
+    }
+    // A real click on the pinned icon, so the app gets what the Windows tray would send. The taskbar cannot be moved under
+    // the cursor like the flyout, so the cursor visits the icon for a moment and comes back.
+    static Task<bool> BarClick(int i, string name, bool right) => WithBar(async t =>
+    {
+        var btns = await TrayButtons(t, 30);
+        var b = i < btns.Count && btns[i].Current.Name.Trim() == name ? btns[i] : btns.FirstOrDefault(e => e.Current.Name.Trim() == name);
+        if (b == null) return false;
+        var r = b.Current.BoundingRectangle;
+        SetWindowLongPtr(t, -20, new IntPtr(GetWindowLongPtr(t, -20).ToInt64() & ~0x20L)); SetLayeredWindowAttributes(t, 0, 1, 2); // hit-testable, still invisible
+        SetWindowPos(t, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // above the dock: TOPMOST, NOSIZE|NOMOVE|NOACTIVATE
+        GetCursorPos(out var c);
+        SetCursorPos((int)(r.X + r.Width / 2), (int)(r.Y + r.Height / 2));
+        await Task.Delay(40);
+        mouse_event(right ? 0x0008u : 0x0002u, 0, 0, 0, UIntPtr.Zero); // RIGHTDOWN / LEFTDOWN
+        mouse_event(right ? 0x0010u : 0x0004u, 0, 0, 0, UIntPtr.Zero);
+        await Task.Delay(150);
+        SetCursorPos(c.X, c.Y);
+        return true;
+    });
+    static List<object> Snap(IntPtr h, List<AutomationElement> btns, bool bar)
+    {
         GetWindowRect(h, out var wr);
         using var shot = new Bitmap(wr.Right - wr.Left, wr.Bottom - wr.Top, PixelFormat.Format32bppRgb);
         using (var g = Graphics.FromImage(shot)) { var dc = g.GetHdc(); PrintWindow(h, dc, 2); g.ReleaseHdc(dc); } // PW_RENDERFULLCONTENT draws the XAML island even at alpha 0
@@ -187,9 +255,8 @@ static class Helper
                 using var ms = new MemoryStream(); crop.Save(ms, ImageFormat.Png);
                 icon = "data:image/png;base64," + Convert.ToBase64String(ms.ToArray());
             }
-            return (object)new { name = b.Current.Name.Trim(), icon };
+            return (object)new { name = b.Current.Name.Trim(), icon, bar };
         }).ToList();
-        CloseOverflow(h);
         return items;
     }
     // The capture has the flyout's backdrop baked in. Key it out: the backdrop colour is the median of the 2px ring around
@@ -247,7 +314,7 @@ static class Helper
             try
             {
                 if (Parent?.HasExited == true) Exit();
-                if (HideTaskbar) ApplyTaskbar(true); // Explorer re-shows it after restarts and display changes
+                if (HideTaskbar && !BarPeek) ApplyTaskbar(true); // Explorer re-shows it after restarts and display changes
                 var fg = GetForegroundWindow();
                 GetWindowThreadProcessId(fg, out var pid);
                 bool own = IsOwn((int)pid);
@@ -497,6 +564,10 @@ static class Helper
             WinEvt = (_, ev, h, idObject, idChild, _, _) =>
             {
                 if (idObject != 0 || idChild != 0 || h == IntPtr.Zero) return; // the window itself, not its parts
+                // a video or game going fullscreen: tell the dock now, not at the next tick. Location changes come for every
+                // moving window (child windows, animations): only the foreground window's own count.
+                if (ev == 0x800B) { if (h == GetForegroundWindow()) CheckFullscreen(); return; }
+                if (ev == 0x0003) CheckFullscreen();
                 // most events in the system are about windows the dock never lists (tooltips, child and hidden windows):
                 // destroy/hide/minimize/cloak matter only for a listed window, show/rename/uncloak for a listed or a new app window
                 bool listed = Listed.Contains(h);
@@ -524,10 +595,26 @@ static class Helper
                     SendLine("{\"event\":\"windows\",\"data\":" + s + "}");
                 });
             };
-            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x0016, 0x0017), (0x8001, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018) })
-                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MINIMIZE start/end, DESTROY/SHOW/HIDE, NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
+            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800C), (0x8017, 0x8018) })
+                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MINIMIZE start/end, DESTROY/SHOW/HIDE, LOCATIONCHANGE/NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
             while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref msg);
         }) { IsBackground = true }.Start();
+    }
+
+    // Sent only when the state (or the fullscreen window's rect) changes. Called on every move of any window, so the cheap
+    // rect test comes first and the process lookup only for a window that really covers its monitor.
+    static string lastFs = "";
+    static void CheckFullscreen()
+    {
+        var fg = GetForegroundWindow();
+        bool fs = IsFullscreen(fg);
+        if (fs) { GetWindowThreadProcessId(fg, out var pid); fs = !IsOwn((int)pid); }
+        RECT r = default;
+        if (fs) GetWindowRect(fg, out r);
+        var key = fs ? $"{r.Left},{r.Top},{r.Right},{r.Bottom}" : "";
+        if (key == lastFs) return;
+        lastFs = key;
+        Send(new { @event = "fullscreen", data = new { fullscreen = fs, fsRect = fs ? new { x = r.Left, y = r.Top, width = r.Right - r.Left, height = r.Bottom - r.Top } : null } });
     }
 
     // peek thumbnails of just the asked windows (Electron's desktopCapturer grabs every window and took ~1 s).
@@ -943,6 +1030,7 @@ static class Helper
     [DllImport("user32")] static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
     [DllImport("user32")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32")] static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32")] static extern void mouse_event(uint f, int dx, int dy, uint data, UIntPtr extra);
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
     [DllImport("user32")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
