@@ -197,7 +197,11 @@ function closePanel() {
   panelKey = null;
   panel().hidden = true;
   panel().innerHTML = '';
+  tidy();
 }
+// a few seconds after a panel or menu closes, hand back the memory it used: the dock then idles for hours
+let tidyTimer;
+const tidy = () => { clearTimeout(tidyTimer); tidyTimer = setTimeout(() => api.purge?.(), 3000); };
 
 function renderPanel(force) {
   const p = panel();
@@ -261,7 +265,29 @@ function settingsHtml() {
     ${tog('login', 'Uruchamiaj razem z Windows')}
     <h4>Opinie i pomysły</h4><div class="row"><input data-set-text="feedback" placeholder="Twój e-mail do zgłoszeń" value="${esc(s.feedback)}"><button data-feedback>Napisz</button></div>
     <h4>Informacje</h4><small class="muted">nimbar ${esc(info.version || '')} · dane: ${esc(info.dataDir || '')}</small>
+    ${updateHtml()}
     <div class="row"><button data-act-global="picker">Widżety…</button><button class="ghost" data-act-global="quit">Zamknij nimbar</button></div></div>`;
+}
+// update check / download+install (main.js update:*); download progress arrives as 'update' events
+let updState = null;
+function updateHtml() {
+  const u = updState || {};
+  const btn = u.busy ? '' : u.newer ? `<button data-update="install">Pobierz i zainstaluj ${esc(u.latest)}${u.size ? ` (${Math.round(u.size / 1048576)} MB)` : ''}</button>` : '<button data-update="check">Sprawdź aktualizacje</button>';
+  return `<div class="row">${btn}<small class="muted" id="updMsg">${esc(u.msg || '')}</small></div>`;
+}
+async function updateAct(what) {
+  if (updState?.busy) return;
+  if (what === 'check') {
+    updState = { busy: true, msg: 'Sprawdzam…' }; renderPanel(true);
+    const r = await api.updateCheck();
+    updState = r.error ? { msg: r.error } : r.newer ? { newer: true, latest: r.latest, size: r.size, msg: `Dostępna nowa wersja ${r.latest}` } : { msg: `Masz najnowszą wersję (${r.current})` };
+  } else {
+    const keep = updState;
+    updState = { busy: true, msg: 'Pobieram… 0%' }; renderPanel(true);
+    const r = await api.updateInstall();
+    updState = r.error ? { ...keep, msg: r.error } : { busy: true, msg: 'Instaluję. nimbar za chwilę uruchomi się ponownie…' };
+  }
+  renderPanel(true);
 }
 function applySettings() {
   const s = S.settings;
@@ -292,6 +318,7 @@ function showMenu(x, y, items, cls = '') {
 const hideMenu = () => {
   const m = $('#menu');
   if (m.hidden || m.classList.contains('out')) return;
+  tidy();
   if (!m.matches('.peek, .tray') || matchMedia('(prefers-reduced-motion: reduce)').matches) { m.hidden = true; return; }
   m.classList.add('out');
   m._t = setTimeout(() => { m.hidden = true; m.classList.remove('out'); }, 140);
@@ -341,6 +368,8 @@ function wire() {
     if (cat) { pickCat = cat.dataset.pickCat; pickQ = ''; return renderPanel(true); }
     const set = t.closest('[data-set]');
     if (set) { const v = set.dataset.val; return setSetting(set.dataset.set, v === 'true' ? true : v === 'false' ? false : v); }
+    const up = t.closest('[data-update]');
+    if (up) return updateAct(up.dataset.update);
     if (t.closest('[data-feedback]')) return S.settings.feedback ? api.open(`mailto:${S.settings.feedback}?subject=${encodeURIComponent('nimbar – pomysł')}`) : null;
     const g = t.closest('[data-act-global]');
     if (g) return globalAct(g.dataset.actGlobal);
@@ -469,10 +498,12 @@ async function boot() {
   if (!st.pinned) { S.pinned = await api.taskbarPins(); persist('pinned'); } // first run: same pins as the Windows taskbar
   secrets = new Set(await api.secretList());
   info = await api.info();
+  api.on('update', pct => { if (!updState?.busy) return; updState.msg = `Pobieram… ${pct}%`; const m = $('#updMsg'); if (m) m.textContent = updState.msg; });
   applySettings();
   wire();
   rebuildDock();
   setInterval(runInsights, 60e3);
+  setInterval(() => api.purge?.(), 120e3); // the clock re-renders every second: without this the renderer creeps up ~1 MB a minute
   setTimeout(runInsights, 8000);
 }
 window.addEventListener('DOMContentLoaded', boot);

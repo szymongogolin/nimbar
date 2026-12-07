@@ -76,5 +76,14 @@ test('Claude transcript usage is read incrementally', async () => {
   require('fs').appendFileSync(f, line('sonnet', 4, now));
   u = await fileUsage(f, since);
   assert.deepStrictEqual(u.models, { opus: 32, sonnet: 5 }); // only the appended line was added
+  // a line longer than the 1 MB read buffer, then one caught half-written: counted once it is complete
+  const big = JSON.stringify({ timestamp: new Date(now).toISOString(), pad: 'x'.repeat(3 << 20), message: { model: 'haiku', usage: { input_tokens: 7, output_tokens: 0 } } }) + '\n';
+  const half = line('haiku', 100, now);
+  require('fs').appendFileSync(f, big + half.slice(0, -5));
+  u = await fileUsage(f, since);
+  assert.deepStrictEqual(u.models, { opus: 32, sonnet: 5, haiku: 7 });
+  require('fs').appendFileSync(f, half.slice(-5));
+  u = await fileUsage(f, since);
+  assert.deepStrictEqual(u.models, { opus: 32, sonnet: 5, haiku: 108 });
   require('fs').unlinkSync(f);
 });

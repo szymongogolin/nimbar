@@ -9,6 +9,8 @@
     <!-- an always-on background helper: one workstation GC thread and a heap kept compact beat throughput -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <TieredPGO>false</TieredPGO>
+    <!-- each method is compiled once, fully optimized: no tier-0 copies kept next to the final code (-1.5 MB under load) -->
+    <TieredCompilation>false</TieredCompilation>
     <UseWPF>true</UseWPF><UseWindowsForms>true</UseWindowsForms> <!-- both profiles, so UIAutomationClient (hidden tray icons) and System.Drawing are referenced -->
   </PropertyGroup>
   <ItemGroup>

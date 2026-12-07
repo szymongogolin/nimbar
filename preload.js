@@ -1,4 +1,4 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webFrame } = require('electron');
 const call = ch => (...a) => ipcRenderer.invoke(ch, ...a);
 
 contextBridge.exposeInMainWorld('api', {
@@ -6,5 +6,8 @@ contextBridge.exposeInMainWorld('api', {
   secretList: call('secret:list'), secretSet: call('secret:set'),
   http: call('http'), helper: call('helper'), sys: call('sys'), open: call('open'), icon: call('icon'),
   recent: call('recent'), pick: call('pick'), images: call('images'), ai: call('ai'), dock: call('dock'), info: call('info'), taskbarPins: call('taskbarPins'), thumbs: call('thumbs'),
-  on: (ch, fn) => { if (['tick', 'blur', 'windows', 'saver'].includes(ch)) ipcRenderer.on(ch, (_, d) => fn(d)); },
+  updateCheck: call('update:check'), updateInstall: call('update:install'),
+  // frees what a closed panel or menu used: Blink caches, decoded images, V8 garbage (Electron also signals memory pressure)
+  purge: () => webFrame.clearCache(),
+  on: (ch, fn) => { if (['tick', 'blur', 'windows', 'saver', 'update'].includes(ch)) ipcRenderer.on(ch, (_, d) => fn(d)); },
 });

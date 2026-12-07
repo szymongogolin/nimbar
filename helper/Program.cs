@@ -25,12 +25,10 @@ static class Helper
     static IntPtr AppBarHwnd = IntPtr.Zero;
     static IntPtr LastFg = IntPtr.Zero;
     static int ParentPid;
+    static Process Parent;
 
-    static void Send(object o)
-    {
-        var s = JsonSerializer.Serialize(o);
-        lock (OutLock) { Console.Out.WriteLine(s); Console.Out.Flush(); }
-    }
+    static void Send(object o) => SendLine(JsonSerializer.Serialize(o));
+    static void SendLine(string s) { lock (OutLock) { Console.Out.WriteLine(s); Console.Out.Flush(); } }
 
     // the helper idles most of the time: after startup, then every few minutes, compact the GC heap and hand
     // untouched pages back to Windows, so the always-on process holds what it really uses, not its startup peak
@@ -50,6 +48,7 @@ static class Helper
         Console.OutputEncoding = new UTF8Encoding(false);
         SetProcessDpiAwarenessContext(new IntPtr(-4)); // per-monitor v2: physical pixels everywhere, same as Electron's window
         if (argv.Length > 0) int.TryParse(argv[0], out ParentPid);
+        if (ParentPid > 0) try { Parent = Process.GetProcessById(ParentPid); } catch (ArgumentException) { Exit(); } // opened once, checked each tick
         AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreAll();
         _ = Task.Run(TickLoop);
         WatchWindows();
@@ -246,7 +245,7 @@ static class Helper
         {
             try
             {
-                if (ParentPid > 0) { try { if (Process.GetProcessById(ParentPid).HasExited) Exit(); } catch (ArgumentException) { Exit(); } }
+                if (Parent?.HasExited == true) Exit();
                 if (HideTaskbar) ApplyTaskbar(true); // Explorer re-shows it after restarts and display changes
                 var fg = GetForegroundWindow();
                 GetWindowThreadProcessId(fg, out var pid);
@@ -276,7 +275,9 @@ static class Helper
     static bool IsOwn(int pid)
     {
         if (pid == Environment.ProcessId || pid == ParentPid) return true;
-        try { return Process.GetProcessById(pid).ProcessName.Equals("electron", StringComparison.OrdinalIgnoreCase) || Process.GetProcessById(pid).ProcessName.Equals("nimbar", StringComparison.OrdinalIgnoreCase); } catch { return false; }
+        // ExePath, not Process.ProcessName: that one snapshots every process in the system, per window, every second
+        var n = Path.GetFileNameWithoutExtension(ExePath(pid) ?? "");
+        return n.Equals("electron", StringComparison.OrdinalIgnoreCase) || n.Equals("nimbar", StringComparison.OrdinalIgnoreCase);
     }
 
     static bool IsFullscreen(IntPtr h)
@@ -344,28 +345,49 @@ static class Helper
     }
 
     // ---------- windows ----------
+    // a window the taskbar would show: visible, unowned, not a tool window, not cloaked, titled
+    static bool IsAppWindow(IntPtr h)
+    {
+        if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return false; // GW_OWNER
+        var ex = GetWindowLongPtr(h, -20).ToInt64();
+        if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return false; // tool window, not app window
+        DwmGetWindowAttribute(h, 14, out int cloaked, 4);
+        return cloaked == 0 && !string.IsNullOrWhiteSpace(WindowText(h));
+    }
+    static volatile HashSet<IntPtr> Listed = new(); // what the last list held; replaced whole, never changed in place
+    // a window's process and exe stay the same for its life: looked up once, not on every refresh
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, (uint pid, bool own, string path, string app)> WinInfo = new();
     static object ListWindows()
     {
         var list = new List<object>();
+        var seen = new HashSet<IntPtr>(); var alive = new HashSet<IntPtr>();
         var fg = LastFg;
         EnumWindows((h, _) =>
         {
-            if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true; // GW_OWNER
-            var ex = GetWindowLongPtr(h, -20).ToInt64();
-            if ((ex & 0x80) != 0 && (ex & 0x40000) == 0) return true; // tool window, not app window
-            DwmGetWindowAttribute(h, 14, out int cloaked, 4);
-            if (cloaked != 0) return true;
-            var title = WindowText(h);
-            if (string.IsNullOrWhiteSpace(title)) return true;
+            if (!IsAppWindow(h)) return true;
             GetWindowThreadProcessId(h, out var pid);
-            if (IsOwn((int)pid)) return true;
-            var path = ExePath((int)AppPid(h, pid));
-            // Explorer hosts other shell apps (Control Panel…) in its own process; the taskbar tells them apart by AppUserModelID
-            var app = path != null && path.EndsWith(@"\explorer.exe", StringComparison.OrdinalIgnoreCase) ? WindowAumid(h) : null;
-            if (app == "Microsoft.Windows.Explorer") app = null;
-            list.Add(new { hwnd = h.ToInt64().ToString(), title, path, app, active = h == fg, minimized = IsIconic(h) });
+            if (!WinInfo.TryGetValue(h, out var wi) || wi.pid != pid)
+            {
+                wi = (pid, IsOwn((int)pid), null, null);
+                if (!wi.own)
+                {
+                    wi.path = ExePath((int)AppPid(h, pid));
+                    // Explorer hosts other shell apps (Control Panel…) in its own process; the taskbar tells them apart by AppUserModelID
+                    if (wi.path != null && wi.path.EndsWith(@"\explorer.exe", StringComparison.OrdinalIgnoreCase)) wi.app = WindowAumid(h);
+                    if (wi.app == "Microsoft.Windows.Explorer") wi.app = null;
+                }
+                // not kept: an Explorer window can turn into Control Panel, a Store app frame gets its app's CoreWindow late
+                if (wi.own || wi.path != null && !wi.path.EndsWith(@"\explorer.exe", StringComparison.OrdinalIgnoreCase) && !wi.path.EndsWith(@"\ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+                    WinInfo[h] = wi;
+            }
+            alive.Add(h);
+            if (wi.own) return true;
+            seen.Add(h);
+            list.Add(new { hwnd = h.ToInt64().ToString(), title = WindowText(h), wi.path, wi.app, active = h == fg, minimized = IsIconic(h) });
             return true;
         }, IntPtr.Zero);
+        foreach (var k in WinInfo.Keys) if (!alive.Contains(k)) WinInfo.TryRemove(k, out _);
+        Listed = seen;
         return list;
     }
     static string WindowAumid(IntPtr h)
@@ -452,6 +474,7 @@ static class Helper
     static long StartClosedAt;
     static WinEventProc WinEvt; // kept in a field so the GC does not collect the callback
     static int windowsDirty;
+    static long lastListAt;
     static string lastWindows;
     static void WatchWindows()
     {
@@ -460,7 +483,12 @@ static class Helper
             WinEvt = (_, ev, h, idObject, idChild, _, _) =>
             {
                 if (idObject != 0 || idChild != 0 || h == IntPtr.Zero) return; // the window itself, not its parts
-                if (ev != 0x8001 && GetAncestor(h, 2) != h) return; // top-level only (a destroyed window has no ancestor left)
+                // most events in the system are about windows the dock never lists (tooltips, child and hidden windows):
+                // destroy/hide/minimize/cloak matter only for a listed window, show/rename/uncloak for a listed or a new app window
+                bool listed = Listed.Contains(h);
+                if (ev is 0x8001 or 0x8003 or 0x0016 or 0x0017 or 0x8017 && !listed) return;
+                if (ev is 0x8002 or 0x800C or 0x8018 && !listed && (GetAncestor(h, 2) != h || !IsAppWindow(h))) return;
+                if (ev == 0x0003 && GetAncestor(h, 2) != h) return; // top-level only
                 if (ev == 0x0003)
                 {
                     GetWindowThreadProcessId(h, out var pid);
@@ -472,12 +500,14 @@ static class Helper
                 if (Interlocked.Exchange(ref windowsDirty, 1) == 1) return;
                 _ = Task.Run(async () =>
                 {
-                    await Task.Delay(80); // one update for a burst of events
+                    // one update for a burst of events; a steady stream (a terminal spinner in its title) refreshes at most ~7 times a second
+                    await Task.Delay((int)Math.Clamp(150 - (Environment.TickCount64 - lastListAt), 40, 150));
                     windowsDirty = 0;
+                    lastListAt = Environment.TickCount64;
                     var s = JsonSerializer.Serialize(ListWindows());
                     if (s == lastWindows) return;
                     lastWindows = s;
-                    Send(new { @event = "windows", data = JsonNode.Parse(s) });
+                    SendLine("{\"event\":\"windows\",\"data\":" + s + "}");
                 });
             };
             foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x0016, 0x0017), (0x8001, 0x8003), (0x800C, 0x800C), (0x8017, 0x8018) })
@@ -640,6 +670,10 @@ static class Helper
     }
 
     // ---------- audio ----------
+    // NAudio's FriendlyName walks the device's whole property store: ~190 ms a read, and the mixer polls every 4 s.
+    // shortcut: a device renamed in Sound settings keeps its old name until the helper restarts
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> DevNames = new(), ExeDescs = new();
+    static string DevName(MMDevice d) => DevNames.GetOrAdd(d.ID, _ => d.FriendlyName);
     static object Volume(DataFlow flow, JsonObject a)
     {
         using var en = new MMDeviceEnumerator();
@@ -647,7 +681,7 @@ static class Helper
         var v = d.AudioEndpointVolume;
         if (a["level"] != null) v.MasterVolumeLevelScalar = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
         if (a["mute"] != null) v.Mute = a["mute"]!.GetValue<bool>();
-        return new { name = d.FriendlyName, level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute };
+        return new { name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute };
     }
 
     // EarTrumpet-style mixer: output devices, the default one's master volume and one row per app (its sessions grouped by exe).
@@ -677,7 +711,7 @@ static class Helper
                 path = ExePath(pid);
                 key = path ?? "pid:" + pid;
                 string desc = null;
-                try { if (path != null) desc = FileVersionInfo.GetVersionInfo(path).FileDescription; } catch { }
+                if (path != null) desc = ExeDescs.GetOrAdd(path, p => { try { return FileVersionInfo.GetVersionInfo(p).FileDescription; } catch { return null; } });
                 name = !string.IsNullOrWhiteSpace(desc) ? desc : path != null ? Path.GetFileNameWithoutExtension(path) : !string.IsNullOrEmpty(s.DisplayName) && !s.DisplayName.StartsWith("@") ? s.DisplayName : "Aplikacja " + pid;
             }
             if (!groups.TryGetValue(key, out var g)) groups[key] = g = (name, path, new List<AudioSessionControl>());
@@ -692,8 +726,8 @@ static class Helper
         var v = d.AudioEndpointVolume;
         return new
         {
-            device = d.ID, name = d.FriendlyName, level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
-            devices = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).Select(x => new { id = x.ID, name = x.FriendlyName }).ToArray(),
+            device = d.ID, name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
+            devices = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).Select(x => new { id = x.ID, name = DevName(x) }).ToArray(),
             apps = groups.Select(kv => new { key = kv.Key, kv.Value.name, kv.Value.path, level = Math.Round(kv.Value.ss[0].SimpleAudioVolume.Volume, 2), mute = kv.Value.ss[0].SimpleAudioVolume.Mute })
                 .OrderBy(x => x.key == "system").ThenBy(x => x.name).ToArray()
         };

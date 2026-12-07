@@ -1,9 +1,10 @@
 // nimbar main process: dock window, helper bridge, local store, secrets, HTTP proxy.
-const { app, BrowserWindow, ipcMain, screen, shell, safeStorage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, shell, safeStorage, dialog, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
+const v8 = require('v8'), vm = require('vm'), crypto = require('crypto');
 const screentime = require('./lib/screentime');
 const aiLocal = require('./lib/ai-local');
 const secretsLib = require('./lib/secrets');
@@ -12,6 +13,10 @@ if (!app.requestSingleInstanceLock()) app.quit();
 // a small dock needs no GPU acceleration: software compositing draws it fine and the GPU process shrinks by ~100 MB
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,HardwareMediaKeyHandling,MediaSessionService');
+// run the (software) GPU compositor and the network service as threads of the main process: two processes fewer, ~25 MB.
+// The network service then also serves main's net.fetch (widget HTTP, AI limits) without a process of its own.
+app.commandLine.appendSwitch('in-process-gpu');
+app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess2');
 
 const DATA = app.getPath('userData');
 const STORE = path.join(DATA, 'store.json');
@@ -28,6 +33,10 @@ let store = readJson(STORE, {});
 let secrets = readJson(SECRETS, {});
 let saveTimer;
 const saveStore = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => writeJsonAtomic(STORE, store), 400); };
+// screen time ticks every second: writing the whole store that often kept the disk (and Defender) busy for nothing.
+// shortcut: a crash loses up to 30 s of screen time
+let screenTimer;
+const saveScreen = () => { screenTimer ??= setTimeout(() => { screenTimer = null; writeJsonAtomic(STORE, store); }, 30000); };
 const settings = () => ({ size: 'M', edge: 'bottom', hideTaskbar: true, ...(store.settings || {}) });
 
 // ---------- helper bridge ----------
@@ -79,7 +88,7 @@ function onHelperEvent(ev, data) {
   if (ev === 'saver') return win?.webContents.send('saver', data); // energy saver switched (from the dock or Quick Settings)
   if (ev !== 'tick') return;
   store.screen = screentime.addTick(store.screen || {}, new Date(), data.exe, data.idleMs);
-  saveStore();
+  saveScreen();
   if (win && data.fullscreen !== fullscreenHidden) {
     fullscreenHidden = data.fullscreen;
     fullscreenHidden ? win.hide() : win.showInactive();
@@ -158,7 +167,7 @@ function getSecret(k) {
   if (!v) return null;
   try { return safeStorage.decryptString(Buffer.from(v, 'base64')); } catch { return null; }
 }
-const iconCache = new Map();
+const iconCache = new Map(); // the renderer also keeps icons across restarts (apps.js), so known apps never get here
 
 ipcMain.handle('store:get', () => ({ ...store, screen: undefined }));
 ipcMain.handle('store:set', (_, k, v) => {
@@ -183,7 +192,8 @@ ipcMain.handle('http', async (_, req) => {
   if (url.protocol !== 'https:') throw new Error('only https URLs');
   const subst = s => secretsLib.substitute(s, url.hostname, getSecret);
   const headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k, subst(v)]));
-  const r = await fetch(subst(req.url), { method: req.method || 'GET', headers, body: subst(req.body), signal: AbortSignal.timeout(15000) });
+  // net.fetch (Chromium's stack), not Node's fetch: loading undici cost the main process ~38 MB
+  const r = await net.fetch(subst(req.url), { method: req.method || 'GET', headers, body: subst(req.body), signal: AbortSignal.timeout(15000) });
   return { status: r.status, ok: r.ok, text: await r.text() };
 });
 ipcMain.handle('helper', (_, cmd, args) => {
@@ -254,7 +264,51 @@ ipcMain.handle('images', (_, dir) => {
   dirs.forEach(d => walk(d, 0));
   return out;
 });
-ipcMain.handle('ai', (_, kind) => aiLocal.read(kind));
+// reading ~150 MB of transcripts leaves ~9 MB of V8 garbage that V8 keeps for minutes; a full GC 2 s later frees it (measured 42 -> 34 MB)
+v8.setFlagsFromString('--expose-gc');
+const gc = vm.runInNewContext('gc');
+let gcTimer; const gcSoon = () => { clearTimeout(gcTimer); gcTimer = setTimeout(gc, 2000); };
+ipcMain.handle('ai', async (_, kind) => { try { return await aiLocal.read(kind); } finally { gcSoon(); } });
+
+// ---------- updates from GitHub releases ----------
+const REPO = 'szymongogolin/nimbar';
+const verNewer = (a, b) => { const p = v => String(v).replace(/^v/, '').split('.').map(n => parseInt(n) || 0); const x = p(a), y = p(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+let release = null; // last checked release; the renderer never supplies the download URL
+ipcMain.handle('update:check', async () => {
+  try {
+    const r = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'nimbar' } });
+    if (!r.ok) return { error: r.status === 404 ? 'Nie znaleziono wydań na GitHubie' : 'GitHub odpowiedział ' + r.status };
+    const j = await r.json(), a = (j.assets || []).find(x => /\.exe$/i.test(x.name));
+    release = a ? { version: j.tag_name.replace(/^v/, ''), url: a.browser_download_url, name: a.name, size: a.size, digest: a.digest } : null;
+    return { current: app.getVersion(), latest: j.tag_name.replace(/^v/, ''), newer: !!a && verNewer(j.tag_name, app.getVersion()), size: a?.size || 0 };
+  } catch (e) { return { error: 'Brak połączenia z GitHubem' }; }
+});
+ipcMain.handle('update:install', async () => {
+  if (!release || !app.isPackaged) return { error: 'Najpierw sprawdź aktualizacje' };
+  const file = path.join(os.tmpdir(), 'nimbar-update', path.basename(release.name));
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const r = await net.fetch(release.url);
+    if (!r.ok) return { error: 'Pobieranie nie powiodło się (' + r.status + ')' };
+    const hash = crypto.createHash('sha256'), out = fs.createWriteStream(file), reader = r.body.getReader();
+    let got = 0, shown = -1;
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      hash.update(value); got += value.length;
+      if (!out.write(value)) await new Promise(res => out.once('drain', res));
+      const pct = Math.floor(got / release.size * 100); if (pct !== shown) { shown = pct; win?.webContents.send('update', pct); }
+    }
+    await new Promise((res, rej) => out.end(err => err ? rej(err) : res()));
+    // shortcut: no code signing; the SHA-256 GitHub reports for the asset is the integrity check (skipped on old assets without one)
+    if (release.digest && release.digest !== 'sha256:' + hash.digest('hex')) { fs.rmSync(file, { force: true }); return { error: 'Plik uszkodzony (zła suma kontrolna)' }; }
+  } catch (e) { return { error: 'Pobieranie nie powiodło się' }; }
+  // The installer kills every process in the install folder, the helper too (the taskbar would stay hidden), so it starts only
+  // once nimbar has closed by itself. --updated keeps the autostart entry, --force-run starts the new version.
+  const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '${file.replace(/'/g, "''")}' -ArgumentList '/S','--updated','--force-run'`;
+  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  setTimeout(() => app.quit(), 300);
+  return { ok: true };
+});
 // window thumbnails for the taskbar-style peek, captured by the helper ({hwnd: dataUrl}). Minimized windows have none.
 ipcMain.handle('thumbs', (_, hwnds) => hcall('thumbs', { hwnds: (hwnds || []).map(String) }));
 // apps pinned to the Windows taskbar, used as the dock's default pins. The File Explorer pin is a shell item with no
@@ -280,11 +334,16 @@ ipcMain.handle('info', () => ({ version: app.getVersion(), keepTaskbar: KEEP_TAS
 // unpackaged, the exe is electron.exe and needs the app folder as its argument
 const applyLogin = () => app.setLoginItemSettings({ openAtLogin: !!settings().login, name: 'nimbar', path: process.execPath, args: app.isPackaged ? [] : [path.resolve(__dirname)] });
 // re-applied at start: an older uninstaller run during an update removes the Run entry
-app.whenReady().then(() => { if (app.isPackaged) applyLogin(); startHelper(); createWindow(); });
+// the installer's "start with Windows" checkbox leaves its choice here (build/installer.nsh); adopted once
+const takeInstallerChoice = () => {
+  const f = path.join(path.dirname(process.execPath), 'autostart-choice');
+  try { const v = fs.readFileSync(f, 'utf8').trim(); fs.unlinkSync(f); store.settings = { ...store.settings, login: v === '1' }; saveStore(); } catch {}
+};
+app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindow(); });
 app.on('second-instance', () => win?.showInactive());
 app.on('before-quit', () => {
   quitting = true;
-  clearTimeout(saveTimer);
+  clearTimeout(saveTimer); clearTimeout(screenTimer);
   try { writeJsonAtomic(STORE, store); } catch {}
   if (helper) { try { helper.stdin.end(); } catch {} } // helper restores the taskbar on stdin close
 });
