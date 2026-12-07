@@ -187,7 +187,7 @@ select option { background: Canvas; color: CanvasText; }
 .apps .app.start svg, .apps .app.desk svg, .apps .app img { width: 64%; height: 64%; margin-bottom: 4px; }
 .apps .app:hover { background-color: var(--tile-hi); } /* the same square the active app has, faded in */
 /* the icon being dragged: lifted above its neighbours, following the pointer with no lag */
-.apps .app.lifted { z-index: 2; scale: 1.12; filter: drop-shadow(0 4px 8px rgba(0,0,0,.35)); transition: transform .14s ease-out, scale .15s ease-out; cursor: grabbing; }
+.apps .app.lifted { z-index: 2; scale: 1.12; filter: drop-shadow(0 4px 8px rgba(0,0,0,.35)); transition: scale .15s ease-out; cursor: grabbing; /* no transform transition: the icon stays under the pointer */ }
 .apps.instant .app { transition: none !important; } /* re-render mid-hover: no pop */
 /* a launched app bounces until its window appears */
 .apps .app.launching > * { animation: launch .7s ease-in-out infinite; }

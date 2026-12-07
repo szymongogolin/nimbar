@@ -129,24 +129,34 @@ document.addEventListener('pointermove', e => {
     d.items = [...d.b.parentNode.querySelectorAll('.app[data-path]')];
     d.from = d.to = d.items.indexOf(d.b);
     clearTimeout(peekTimer); peekFor = null; hideMenu();
-    mag.x = null; magnify(d.b.parentNode); // icons settle to normal size, so every slot is the same width
-    d.slot = d.items.length > 1 ? d.items[1].offsetLeft - d.items[0].offsetLeft : d.b.offsetWidth;
     d.b.classList.add('lifted'); d.b.setPointerCapture(e.pointerId);
+    d.b.closest('.w').style.transition = 'none'; // the widget's margin follows magnify() at once, so the pointer maths holds
   }
-  const x = clamp(dx, -(d.from + .3) * d.slot, (d.items.length - 1 - d.from + .3) * d.slot); // stays within its group
-  d.b.style.translate = `${x}px 0`;
-  d.to = clamp(Math.round(d.from + x / d.slot), 0, d.items.length - 1);
-  d.items.forEach((it, i) => {
-    if (it === d.b) return;
-    const shift = i > d.from && i <= d.to ? -d.slot : i < d.from && i >= d.to ? d.slot : 0;
-    it.style.translate = shift ? `${shift}px 0` : '';
-  });
+  // The magnification keeps following the pointer while dragging: the dragged icon moves to the slot under the
+  // pointer in the DOM, its neighbours slide (FLIP on `translate`) and magnify() re-spreads the strip around it.
+  const strip = d.b.parentNode, px = e.clientX - strip.closest('.w').getBoundingClientRect().left;
+  const cur = [...strip.querySelectorAll('.app[data-path]')], slots = cur.map(b => b.offsetLeft + b.offsetWidth / 2); // layout, not transforms
+  const to = slots.reduce((best, c, i) => Math.abs(c - px) < Math.abs(slots[best] - px) ? i : best, 0);
+  if (cur[to] !== d.b) {
+    const before = new Map(cur.map(b => [b, b.offsetLeft]));
+    const others = cur.filter(b => b !== d.b);
+    strip.insertBefore(d.b, others[to] || others.at(-1).nextSibling);
+    for (const b of others) { const dl = before.get(b) - b.offsetLeft; if (dl) { b.style.transition = 'none'; b.style.translate = `${dl}px 0`; } }
+    strip.offsetWidth;
+    for (const b of others) { b.style.transition = ''; b.style.translate = ''; }
+    d.to = to;
+  }
+  mag.x = px; magnify(strip);
+  // keep the dragged icon under the pointer: its layout centre plus magnify's shift (the widget may have moved: re-measure)
+  const dxMag = parseFloat(d.b.style.getPropertyValue('--x')) || 0, px2 = e.clientX - strip.closest('.w').getBoundingClientRect().left;
+  d.b.style.translate = `${px2 - (d.b.offsetLeft + d.b.offsetWidth / 2 + dxMag)}px 0`;
 });
 const dropApp = e => {
   const d = dragApp;
   if (!d || e.pointerId !== d.id) return;
   dragApp = null;
   if (!d.live) return;
+  d.b.closest('.w').style.transition = '';
   justDragged = true; setTimeout(() => { justDragged = false; }, 50); // swallow the click that ends the drag
   // commit at once, then slide every icon from where it is on screen to its new slot (FLIP),
   // so a magnify pass right after the drop cannot catch the old order
