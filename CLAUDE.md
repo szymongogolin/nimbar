@@ -6,7 +6,7 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
 ## Współpraca z użytkownikiem
 - **Odpowiadaj po polsku, w stylu przyjaznym ADHD:** krótko, nagłówki/pogrubienia, listy, na końcu „co teraz zrobić”.
 - Napisy w UI są po polsku.
-- Po zmianie: zbuduj, zainstaluj, a potem **poproś użytkownika, żeby sam uruchomił nimbar z menu Start** (patrz „MSIX” niżej).
+- Po zmianie: zbuduj, zamknij nimbar (`scripts/close-nimbar.ps1`), zainstaluj i uruchom go przez Explorer (patrz „MSIX” niżej).
 - Testy na ekranie ograniczaj do minimum. Nie zmieniaj tapety ani ustawień Windows do testów. Nie włączaj autostartu bez prośby.
 - Nie zostawiaj otwartego `--remote-debugging-port`.
 - Nie czytaj ani nie wypisuj zawartości `~/.claude/.credentials.json` i `~/.codex/*` (tokeny). Kod może je czytać, Ty nie.
@@ -45,9 +45,9 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
 
 ## ⚠️ Pułapki (każda już raz coś zepsuła)
 - **Wspólny globalny zakres renderera:** wszystkie pliki `renderer/**/*.js` dzielą jeden zakres. Zdublowany `const` na najwyższym poziomie (np. `seen` w core.js i apps.js) wywala **cały** plik i dok jest pusty. Przed dodaniem globalnej nazwy zrób grep po `renderer/`.
-- **MSIX / wirtualizacja AppData:** nimbar uruchomiony z powłoki Claude zapisuje ustawienia do prywatnej kopii AppData. **Nigdy nie uruchamiaj nimbar sam**, tylko proś użytkownika o start z menu Start.
+- **MSIX / wirtualizacja AppData:** nimbar uruchomiony z powłoki Claude zapisuje ustawienia do prywatnej kopii AppData. **Nie uruchamiaj `nimbar.exe` bezpośrednio.** Uruchamiaj go przez `explorer.exe "$env:LOCALAPPDATA\Programs\nimbar\nimbar.exe"`: start przejmuje wtedy Explorer z DCOM (`explorer /factory … -Embedding`), poza piaskownicą, tak jak z menu Start. Sprawdzone: zapis trafia do prawdziwego `store.json`, a kopia w `Packages\Claude_*` nie powstaje.
 - **Gdzie jest konfiguracja:** `%APPDATA%\nimbar\store.json` (układ doku, widżety, ustawienia) i `secrets.json` (klucze, DPAPI). Reinstalacja ich nie rusza. Powłoka Claude widzi AppData przez wirtualizację MSIX: kopia w `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\nimbar` **przesłania** prawdziwy plik. Żeby zobaczyć aktualną konfigurację użytkownika, odsuń tę kopię na bok. Kopia zapasowa konfiguracji leży w `config/` (poza gitem).
-- **Zamykanie:** `taskkill /im nimbar.exe` bez `/f`, a potem czekaj, aż znikną procesy `nimbar` i `nimbar-helper`. `Stop-Process -Force` na nimbar zamroził kiedyś pasek. Twarde zabicie helpera pomija przywracanie paska zadań. Ratunek: `restore-taskbar.ps1`.
+- **Zamykanie:** `scripts/close-nimbar.ps1`. Wysyła `WM_CLOSE` do wszystkich okien doku (także tych zgłaszanych jako niewidoczne), a nimbar sam wychodzi po zamknięciu ostatniego i przywraca pasek. Skrypt czeka, aż znikną `nimbar` i `nimbar-helper`. `taskkill` bez `/f` z powłoki Claude jest odrzucany („only forcefully”). `Stop-Process -Force` na nimbar zamroził kiedyś pasek. Twarde zabicie helpera pomija przywracanie paska zadań. Ratunek: `restore-taskbar.ps1`.
 - **Menu Win+X:** nie da się go przesunąć nad logo w doku. Jest przypięte do przycisku Start ukrytego paska, a Explorer przez ok. 1,1 s po otwarciu cofa każdą zmianę pozycji, co daje miganie. Dlatego prawy klik na logo Start rysuje **własne menu** z pozycjami Win+X (`apps.js`, hak `menu`).
 - **PowerShell przy edycji JS:** `"…${x}…"` w podwójnych cudzysłowach zjada interpolację JS. Do edycji używaj narzędzia Edit. Pliki mają mieszane końce linii (CRLF/LF).
 - **`data-change="X"`** wywołuje `act[X]`. Nazwy akcji nie mogą się kłócić (checkbox „desk” odpalał kiedyś Win+D, stąd `deskOpt`).
@@ -100,7 +100,7 @@ Widżet aplikacji (`apps.js`):
 - **Instalacja nowej wersji:**
   ```powershell
   npm run dist      # helper jako jeden plik exe w bin/helper-dist, potem instalator NSIS przez junction w %TEMP% (ścieżki >260 znaków)
-  taskkill /im nimbar.exe   # bez /f, poczekaj aż znikną nimbar i nimbar-helper
+  .\scripts\close-nimbar.ps1   # łagodnie, czeka aż znikną nimbar i nimbar-helper
   Start-Process -Wait "dist\nimbar Setup <wersja>.exe" -ArgumentList '/S'
   ```
   - Weryfikacja: poszukaj charakterystycznego fragmentu nowego kodu w tekście `%LOCALAPPDATA%\Programs\nimbar\resources\app.asar`.

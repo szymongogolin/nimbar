@@ -54,12 +54,14 @@ def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ikony zasobnika (przyp
     const items = await trayLoad, open = !m.hidden && m.classList.contains('tray');
     trayLoad = null;
     if (!trayCache || (open && JSON.stringify(items) !== JSON.stringify(trayCache))) trayShow(ctx.el, items);
+    if (JSON.stringify(items) !== JSON.stringify(trayCache)) try { localStorage.setItem('nimbar-tray', JSON.stringify(items)); } catch {}
     trayCache = items;
     inst.forEach(it => { if (it.d.id === 'tray-icon') update(it); });
     if (!trayWatch) m._keep = false;
   },
   tile: () => icon('tray') });
-let trayCache = null, trayLoad = null, trayWatch = null;
+// the last icons outlive restarts, so even the first open after start shows the panel at once
+let trayCache = (() => { try { return JSON.parse(localStorage.getItem('nimbar-tray')); } catch { return null; } })(), trayLoad = null, trayWatch = null;
 function trayShow(el, items) {
   const docked = trayDocked();
   items = items.filter(it => !docked.has(trayKey(it.name))); // icons on the dock leave the panel, as on Windows
