@@ -1,5 +1,7 @@
 // System: 23 widgets fed by four shared sources (sys stats, processes, helper reads, battery).
 const ICONS = {
+  // Windows 11's wired-network icon: a monitor with the cable plugged in below
+  ethernet: '<rect x="3" y="3" width="18" height="12" rx="1.5"/><path d="M12 15v3M8.5 21v-3h7v3"/>',
   wifi: '<path d="M2 9a14 14 0 0 1 20 0M5 12.5a9.5 9.5 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/>',
   bt: '<path d="M7 7l10 10-5 5V2l5 5L7 17"/>',
   plane: '<path d="M2 16l20-6-20-6 4 6zM6 10h8"/>',
@@ -40,7 +42,7 @@ def({ id: 'top-ram', cat: 'System', name: 'Top RAM', desc: 'Trzy aplikacje zajmu
   data: procs, click: taskmgr,
   tile: d => (d.ram || []).slice(0, 3).map(p => ui.stack(fmt.bytes(p.bytes), esc(p.name).slice(0, 10))).join('') });
 
-def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ukryte ikony zasobnika, jedno kliknięcie dalej.', w: 1, preview: true,
+def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ikony zasobnika (przypięte i ukryte), jedno kliknięcie dalej.', w: 1, preview: true,
   // our own glass panel; the helper reads the icons from the (invisible) Windows flyout and forwards clicks to it.
   // Reading takes ~0.4 s, so the panel opens at once with the last icons and refreshes them in the background.
   click: async ctx => {
@@ -53,15 +55,18 @@ def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ukryte ikony zasobnika
     trayLoad = null;
     if (!trayCache || (open && JSON.stringify(items) !== JSON.stringify(trayCache))) trayShow(ctx.el, items);
     trayCache = items;
+    inst.forEach(it => { if (it.d.id === 'tray-icon') update(it); });
     if (!trayWatch) m._keep = false;
   },
   tile: () => icon('tray') });
 let trayCache = null, trayLoad = null, trayWatch = null;
 function trayShow(el, items) {
+  const docked = trayDocked();
+  items = items.filter(it => !docked.has(trayKey(it.name))); // icons on the dock leave the panel, as on Windows
   const m = $('#menu'), r = el.getBoundingClientRect(), top = S.settings.edge === 'top';
   showMenu(0, top ? r.bottom + 10 : r.top - 10, items.length
     ? items.map((it, i) => [`<img src="${it.icon || ''}" alt="${esc(it.name)}" title="${esc(it.name)}">`, () => trayClick(i, false)])
-    : [['<span class="muted">Brak ukrytych ikon</span>', hideMenu]], 'tray');
+    : [['<span class="muted">Brak ikon w zasobniku</span>', hideMenu]], 'tray');
   m.style.left = clamp(r.left + r.width / 2 - m.offsetWidth / 2, 4, innerWidth - m.offsetWidth - 4) + 'px';
   m.querySelectorAll('img').forEach(im => im.decode().then(() => { im.style.width = im.naturalWidth / devicePixelRatio + 'px'; }).catch(() => {})); // 1:1 physical pixels, crisp
   m._tray = items;
@@ -74,7 +79,9 @@ async function trayClick(i, right) {
   m._keep = true;
   trayWatch = { at: Infinity }; // pending: also stops a finishing refresh from dropping _keep
   await trayLoad; // both drive the same Windows flyout
-  await api.helper('trayClick', { i, name: it.name, right }).catch(() => {});
+  // pinned icons (bar) come first; each group is indexed on its own in the helper
+  const idx = it.bar ? i : i - m._tray.filter(x => x.bar).length;
+  await api.helper('trayClick', { i: idx, name: it.name, right, bar: !!it.bar }).catch(() => {});
   trayWatch = { at: Date.now(), base: undefined };
 }
 
@@ -92,6 +99,87 @@ document.addEventListener('contextmenu', e => {
   const b = e.target.closest?.('#menu.tray [data-mi]');
   if (b) trayClick(+b.dataset.mi, true);
 });
+
+// ---------- tray icons dragged onto the dock (like pinning them on the Windows taskbar) ----------
+// an icon is found again by its app name: the rest of the tooltip is live status ("EarTrumpet: 40% - Głośniki")
+const trayKey = n => { n = (n || '').trim(); const k = [n.indexOf(':'), n.indexOf('('), n.indexOf(' - ')].filter(i => i > 0); return (k.length ? n.slice(0, Math.min(...k)) : n).trim(); };
+const trayDocked = () => new Set(S.widgets.filter(w => w.id === 'tray-icon').map(w => trayKey(S.cfg[w.uid]?.name)));
+def({ id: 'tray-icon', cat: 'System', name: 'Ikona zasobnika', desc: 'Ikona z zasobnika przeciągnięta na dok.', w: 1, every: 60000, hidden: true,
+  // pinned icons are read from the hidden taskbar without opening anything; the others only when the tray panel opens
+  data: async ctx => {
+    const list = ctx.cfg.bar ? await api.helper('trayBar').catch(() => []) : trayCache || [];
+    const it = list.find(x => trayKey(x.name) === trayKey(ctx.cfg.name));
+    return { name: it?.name || ctx.cfg.name, icon: it?.icon || ctx.cfg.icon };
+  },
+  tile: d => `<img src="${d.icon || ''}" alt="">`,
+  rendered: ctx => {
+    ctx.el.title = ctx.data?.name || ctx.cfg.name;
+    const im = ctx.el.querySelector('img');
+    im?.decode().then(() => { im.style.width = im.naturalWidth / devicePixelRatio + 'px'; }).catch(() => {}); // 1:1 physical pixels
+  },
+  click: ctx => api.helper('trayClick', { i: -1, name: ctx.data?.name || ctx.cfg.name, right: false, bar: !!ctx.cfg.bar }).catch(() => {}),
+  menu: ctx => { api.helper('trayClick', { i: -1, name: ctx.data?.name || ctx.cfg.name, right: true, bar: !!ctx.cfg.bar }).catch(() => {}); return null; },
+});
+let trayDrag = null;
+document.addEventListener('pointerdown', e => {
+  const b = e.button === 0 && e.target.closest?.('#menu.tray [data-mi]');
+  const it = b && $('#menu')._tray?.[+b.dataset.mi];
+  trayDrag = it ? { b, it, x: e.clientX, y: e.clientY, ghost: null } : null;
+});
+document.addEventListener('pointermove', e => {
+  const d = trayDrag;
+  if (!d) return;
+  if (!d.ghost) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
+    d.ghost = d.b.querySelector('img').cloneNode();
+    d.ghost.className = 'tray-ghost';
+    document.body.append(d.ghost);
+    d.b.setPointerCapture(e.pointerId); // keeps the moves coming (and the window clickable) over the dock
+  }
+  d.ghost.style.translate = `${e.clientX}px ${e.clientY}px`;
+});
+document.addEventListener('pointerup', e => {
+  const d = trayDrag;
+  trayDrag = null;
+  if (!d?.ghost) return;
+  d.ghost.remove();
+  const eat = ev => ev.stopPropagation(); // the click that ends a drag must not open the app
+  document.addEventListener('click', eat, true);
+  setTimeout(() => document.removeEventListener('click', eat, true));
+  const r = $('#dock').getBoundingClientRect();
+  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top - 20 || e.clientY > r.bottom + 20) return;
+  if (trayDocked().has(trayKey(d.it.name))) return hideMenu();
+  const next = [...dock().children].find(el => { const b = el.getBoundingClientRect(); return e.clientX < b.left + b.width / 2; });
+  const at = next ? S.widgets.findIndex(w => w.uid === next.dataset.uid) : -1;
+  const uid = `tray-icon-${Math.random().toString(36).slice(2, 8)}`;
+  S.cfg[uid] = { name: d.it.name, icon: d.it.icon, bar: !!d.it.bar };
+  S.widgets.splice(at < 0 ? S.widgets.length : at, 0, { id: 'tray-icon', uid });
+  persist('cfg'); persist('widgets'); rebuildDock();
+  hideMenu();
+});
+// ...and back: a docked tray icon dropped on the tray tile or into the open tray panel returns to the tray.
+// Capture phase, so the dock's own reorder handlers (core.js) never see these drags.
+const trayTarget = e => $('.w.dragging.w-tray-icon') && e.target.closest?.('.w-tray, #menu.tray:not([hidden])');
+let trayOver = null;
+const trayHover = el => { if (el !== trayOver) { trayOver?.classList.remove('drop-in'); el?.classList.add('drop-in'); trayOver = el; } };
+document.addEventListener('dragover', e => {
+  const t = trayTarget(e);
+  trayHover(t || null);
+  if (t) { e.preventDefault(); e.stopPropagation(); }
+}, true);
+document.addEventListener('dragend', () => trayHover(null), true);
+document.addEventListener('drop', e => {
+  const t = trayTarget(e);
+  if (!t) return;
+  e.preventDefault(); e.stopPropagation();
+  trayHover(null);
+  const uid = $('.w.dragging').dataset.uid;
+  setTimeout(() => { // after dragend, which core.js still needs the tile for
+    removeWidget(uid);
+    const m = $('#menu'), tile = $('.w-tray');
+    if (!m.hidden && m.classList.contains('tray') && tile && trayCache) trayShow(tile, trayCache); // the icon shows up in the panel again
+  });
+}, true);
 def({ id: 'language', cat: 'System', name: 'Język', desc: 'Bieżący układ klawiatury; kliknij, by przełączyć.', w: 1, every: 2000,
   data: () => api.helper('layout'), click: async ctx => { await keys('win+space'); setTimeout(ctx.refresh, 600); },
   tile: d => `<b style="font-size:1.2em">${esc(d.code || '–')}</b>` });
@@ -149,9 +237,10 @@ battDef('battery-gauge', 'Bateria – wskaźnik paliwa', 'Samochodowy wskaźnik 
   d => { const a = (-90 + d.pct * 1.8) * Math.PI / 180; return `<svg width="44" height="28" viewBox="0 0 44 28"><path d="M4 24a18 18 0 0 1 36 0" fill="none" stroke="var(--line)" stroke-width="4"/><text x="2" y="28" font-size="7" fill="var(--bad)">E</text><text x="37" y="28" font-size="7" fill="var(--muted)">F</text><line x1="22" y1="24" x2="${22 + Math.sin(a) * 15}" y2="${24 - Math.cos(a) * 15}" stroke="var(--accent)" stroke-width="2" stroke-linecap="round"/></svg>`; });
 
 def({ id: 'quick-toggles', cat: 'System', name: 'Szybkie przełączniki', desc: 'Wi-Fi, Bluetooth, hotspot i tryb samolotowy.', w: 1, every: 10000,
-  data: () => api.helper('radios'),
-  tile: d => `<span style="opacity:${(Array.isArray(d) ? d : []).some(r => r.kind === 'WiFi' && r.on) ? 1 : .35}">${icon('wifi', 18)}</span>`, // the rest lives in the card
-  card: d => `<div class="dial">${(Array.isArray(d) ? d : []).map(r => `<button data-act="radio" data-kind="${esc(r.kind)}" data-on="${!r.on}" class="${r.on ? 'on' : ''}">${icon(r.kind === 'Bluetooth' ? 'bt' : 'wifi')}<span>${esc(r.name)}</span></button>`).join('')}
+  data: async () => { const [r, link] = await Promise.all([api.helper('radios'), api.helper('link').catch(() => null)]); return { radios: Array.isArray(r) ? r : [], link }; },
+  tile: d => d.link === 'ethernet' ? icon('ethernet', 18) // on a cable the tile shows the wired icon, as the Windows tray does
+    : `<span style="opacity:${(d.radios || []).some(r => r.kind === 'WiFi' && r.on) ? 1 : .35}">${icon('wifi', 18)}</span>`, // the rest lives in the card
+  card: d => `<div class="dial">${(d.radios || []).map(r => `<button data-act="radio" data-kind="${esc(r.kind)}" data-on="${!r.on}" class="${r.on ? 'on' : ''}">${icon(r.kind === 'Bluetooth' ? 'bt' : 'wifi')}<span>${esc(r.name)}</span></button>`).join('')}
     <button data-act="settings" data-uri="ms-settings:network-mobilehotspot">${icon('hotspot')}<span>Hotspot</span></button><button data-act="settings" data-uri="ms-settings:network-airplanemode">${icon('plane')}<span>Tryb samolotowy</span></button></div>`,
   act: {
     radio: async (ctx, el) => { await api.helper('radios', { kind: el.dataset.kind, on: el.dataset.on === 'true' }); ctx.refresh(); },

@@ -9,5 +9,5 @@ contextBridge.exposeInMainWorld('api', {
   updateCheck: call('update:check'), updateInstall: call('update:install'),
   // frees what a closed panel or menu used: Blink caches, decoded images, V8 garbage (Electron also signals memory pressure)
   purge: () => webFrame.clearCache(),
-  on: (ch, fn) => { if (['tick', 'blur', 'windows', 'saver', 'update', 'store'].includes(ch)) ipcRenderer.on(ch, (_, d) => fn(d)); },
+  on: (ch, fn) => { if (['tick', 'blur', 'windows', 'saver', 'update', 'store', 'fullscreen'].includes(ch)) ipcRenderer.on(ch, (_, d) => fn(d)); },
 });

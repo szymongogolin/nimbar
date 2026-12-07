@@ -85,18 +85,30 @@ function applyTaskbar() { if (helper) hcall('taskbar', { hide: hideTaskbarOn() }
 function onHelperEvent(ev, data) {
   if (ev === 'windows') return sendAll('windows', data); // pushed by the helper the moment windows change
   if (ev === 'saver') return sendAll('saver', data); // energy saver switched (from the dock or Quick Settings)
+  if (ev === 'fullscreen') return setFullscreen(data); // pushed the moment a window goes fullscreen or back
   if (ev !== 'tick') return;
   store.screen = screentime.addTick(store.screen || {}, new Date(), data.exe, data.idleMs);
   saveScreen();
-  // a fullscreen window (game, video) hides only the dock on its own monitor
+  setFullscreen(data); // the tick re-checks it every second too, in case an event was missed
+  for (const [id, w] of docks) {
+    // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
+    if (!w.fsHidden) { const d = displayOf(id), g = d && geometry(d), b = w.getBounds(); if (g && ['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow(id); }
+  }
+  sendAll('tick', data);
+}
+// A fullscreen window (game, video) hides only the dock on its own monitor. The dock fades out first and the window
+// hides after it (a hidden window keeps fullscreen video on its fast path); coming back, it shows and fades in.
+const FS_FADE = 180; // ms, the .fs-out transition in style.css
+function setFullscreen(data) {
   const fsDisplay = data.fullscreen && data.fsRect ? screen.getDisplayMatching(screen.screenToDipRect(null, data.fsRect)).id : null;
   for (const [id, w] of docks) {
     const hide = id === fsDisplay;
-    if (hide !== !!w.fsHidden) { w.fsHidden = hide; hide ? w.hide() : w.showInactive(); }
-    // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
-    if (!hide) { const d = displayOf(id), g = d && geometry(d), b = w.getBounds(); if (g && ['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow(id); }
+    if (hide === !!w.fsHidden) continue;
+    w.fsHidden = hide;
+    clearTimeout(w.fsTimer);
+    if (hide) { w.webContents.send('fullscreen', true); w.fsTimer = setTimeout(() => w.hide(), FS_FADE); }
+    else { w.showInactive(); w.webContents.send('fullscreen', false); }
   }
-  sendAll('tick', data);
 }
 
 // ---------- dock windows: one per monitor, the primary one first ----------
@@ -323,8 +335,12 @@ ipcMain.handle('update:install', async () => {
     if (release.digest && release.digest !== 'sha256:' + hash.digest('hex')) { fs.rmSync(file, { force: true }); return { error: 'Plik uszkodzony (zła suma kontrolna)' }; }
   } catch (e) { return { error: 'Pobieranie nie powiodło się' }; }
   // The installer kills every process in the install folder, the helper too (the taskbar would stay hidden), so it starts only
-  // once nimbar has closed by itself. --updated keeps the autostart entry, --force-run starts the new version.
-  const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '${file.replace(/'/g, "''")}' -ArgumentList '/S','--updated','--force-run'`;
+  // once nimbar has closed by itself. --updated keeps the autostart entry, --force-run asks it to start the new version;
+  // that start goes through the shell and does not always happen, so the script starts nimbar itself when it is not running.
+  const q = s => `'${s.replace(/'/g, "''")}'`;
+  const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; `
+    + `(Start-Process -FilePath ${q(file)} -ArgumentList '/S','--updated','--force-run' -PassThru).WaitForExit(); Start-Sleep -Seconds 3; `
+    + `if (-not (Get-Process nimbar -ErrorAction SilentlyContinue)) { Start-Process -FilePath ${q(process.execPath)} }`;
   spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   setTimeout(() => app.quit(), 300);
   return { ok: true };
