@@ -22,7 +22,7 @@ static class Helper
 {
     static readonly object OutLock = new();
     static volatile bool HideTaskbar;
-    static IntPtr AppBarHwnd = IntPtr.Zero;
+    static readonly HashSet<IntPtr> AppBars = new(); // one dock window per monitor, each its own AppBar
     static IntPtr LastFg = IntPtr.Zero;
     static int ParentPid;
     static Process Parent;
@@ -79,7 +79,7 @@ static class Helper
     {
         HideTaskbar = false; // first, so the tick loop cannot hide the taskbar again while we exit
         try { ApplyTaskbar(false); } catch { }
-        try { RemoveAppBar(); } catch { }
+        try { RemoveAppBars(); } catch { }
         try { var h = FindWindow(OverflowCls, null); if (h != IntPtr.Zero) Ghost(h, false); } catch { } // the real flyout is visible again
     }
 
@@ -93,7 +93,7 @@ static class Helper
                 ApplyTaskbar(HideTaskbar);
                 return HideTaskbar;
             case "appbar": return SetAppBar(new IntPtr(long.Parse(a["hwnd"]!.ToString())), a["edge"]!.ToString(), a["height"]!.GetValue<int>());
-            case "appbarRemove": RemoveAppBar(); return true;
+            case "appbarRemove": if (a["hwnd"] is { } hw) RemoveAppBar(new IntPtr(long.Parse(hw.ToString()))); else RemoveAppBars(); return true;
             case "workarea": { var r = new RECT(); SystemParametersInfo(0x30, 0, ref r, 0); return new { r.Left, r.Top, r.Right, r.Bottom }; }
             case "windows": return ListWindows();
             case "appIcon": return await AppIcon(new IntPtr(long.Parse(a["hwnd"]!.ToString())));
@@ -251,6 +251,8 @@ static class Helper
                 GetWindowThreadProcessId(fg, out var pid);
                 bool own = IsOwn((int)pid);
                 if (!own && fg != IntPtr.Zero) LastFg = fg;
+                bool fs = !own && IsFullscreen(fg);
+                RECT fr = default; if (fs) GetWindowRect(fg, out fr);
                 var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
                 GetLastInputInfo(ref lii);
                 Send(new
@@ -260,7 +262,8 @@ static class Helper
                     {
                         exe = own ? null : ExeName((int)pid),
                         title = own ? null : WindowText(fg),
-                        fullscreen = !own && IsFullscreen(fg),
+                        fullscreen = fs,
+                        fsRect = fs ? new { x = fr.Left, y = fr.Top, width = fr.Right - fr.Left, height = fr.Bottom - fr.Top } : null, // physical px: main finds the monitor
                         idleMs = (uint)Environment.TickCount - lii.dwTime
                     }
                 });
@@ -294,37 +297,47 @@ static class Helper
     }
 
     // ---------- taskbar + appbar ----------
-    // The dock lives on the primary screen only, so only the primary taskbar is hidden; restore shows them all.
+    // The dock is on every monitor, so the primary taskbar and the secondary ones are hidden and restored together.
     static void ApplyTaskbar(bool hide)
     {
+        foreach (var t in Taskbars())
+            if (IsWindowVisible(t) == hide) ShowWindow(t, hide ? 0 : 5); // SW_HIDE / SW_SHOW
+    }
+    static IEnumerable<IntPtr> Taskbars()
+    {
         var t = FindWindow("Shell_TrayWnd", null);
-        if (t != IntPtr.Zero && IsWindowVisible(t) == hide) ShowWindow(t, hide ? 0 : 5); // SW_HIDE / SW_SHOW
-        if (hide) return;
+        if (t != IntPtr.Zero) yield return t;
         IntPtr s = IntPtr.Zero;
-        while ((s = FindWindowEx(IntPtr.Zero, s, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
-            if (!IsWindowVisible(s)) ShowWindow(s, 5);
+        while ((s = FindWindowEx(IntPtr.Zero, s, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero) yield return s;
     }
 
     // total = the dock's full height from the screen edge, in physical pixels (the helper is per-monitor DPI aware,
     // like the Electron window). At the bottom the hidden taskbar still reserves its strip and the shell stacks our
     // bar above it, so only the part of the dock that sticks out above that strip is registered.
-    static object SetAppBar(IntPtr hwnd, string edge, int total)
+    static object SetAppBar(IntPtr hwnd, string edge, int total) { lock (AppBars) return SetAppBarLocked(hwnd, edge, total); } // commands run in parallel, one per monitor
+    static object SetAppBarLocked(IntPtr hwnd, string edge, int total)
     {
         int height = total;
         if (edge == "bottom")
         {
             var st = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>() };
             bool autoHide = (SHAppBarMessage(4, ref st) & 1) != 0; // ABM_GETSTATE & ABS_AUTOHIDE
-            GetWindowRect(FindWindow("Shell_TrayWnd", null), out var tr);
+            var mon = MonitorFromWindow(hwnd, 1);
             var pm = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-            GetMonitorInfo(MonitorFromWindow(hwnd, 1), ref pm);
-            int reserved = !autoHide && tr.Bottom >= pm.rcMonitor.Bottom && tr.Top > pm.rcMonitor.Top ? tr.Bottom - tr.Top : 0;
+            GetMonitorInfo(mon, ref pm);
+            // the hidden taskbar of this monitor (primary or secondary) still reserves its strip
+            int reserved = 0;
+            if (!autoHide) foreach (var t in Taskbars())
+            {
+                if (MonitorFromWindow(t, 0) != mon) continue;
+                GetWindowRect(t, out var tr);
+                if (tr.Bottom >= pm.rcMonitor.Bottom && tr.Top > pm.rcMonitor.Top) reserved = tr.Bottom - tr.Top;
+            }
             height = total - reserved;
-            if (height <= 0) { RemoveAppBar(); return new { reserved, height = 0 }; }
+            if (height <= 0) { RemoveAppBar(hwnd); return new { reserved, height = 0 }; }
         }
-        if (AppBarHwnd != IntPtr.Zero && AppBarHwnd != hwnd) RemoveAppBar();
         var abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>(), hWnd = hwnd, uCallbackMessage = 0x0400 + 77 };
-        if (AppBarHwnd == IntPtr.Zero) { SHAppBarMessage(0, ref abd); AppBarHwnd = hwnd; } // ABM_NEW
+        if (AppBars.Add(hwnd)) SHAppBarMessage(0, ref abd); // ABM_NEW
         var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         GetMonitorInfo(MonitorFromWindow(hwnd, 1), ref mi);
         abd.uEdge = edge == "top" ? 1u : 3u;
@@ -336,13 +349,13 @@ static class Helper
         return new { abd.rc.Left, abd.rc.Top, abd.rc.Right, abd.rc.Bottom };
     }
 
-    static void RemoveAppBar()
+    static void RemoveAppBar(IntPtr hwnd)
     {
-        if (AppBarHwnd == IntPtr.Zero) return;
-        var abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>(), hWnd = AppBarHwnd };
+        lock (AppBars) if (!AppBars.Remove(hwnd)) return;
+        var abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf<APPBARDATA>(), hWnd = hwnd };
         SHAppBarMessage(1, ref abd); // ABM_REMOVE
-        AppBarHwnd = IntPtr.Zero;
     }
+    static void RemoveAppBars() { IntPtr[] all; lock (AppBars) all = AppBars.ToArray(); foreach (var h in all) RemoveAppBar(h); }
 
     // ---------- windows ----------
     // a window the taskbar would show: visible, unowned, not a tool window, not cloaked, titled

@@ -1,6 +1,6 @@
 {
   "name": "nimbar",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Smart dock for Windows 11 with live widgets",
   "main": "main.js",
   "scripts": {

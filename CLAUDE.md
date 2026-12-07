@@ -13,7 +13,14 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
 - Komendy helpera, które coś zmieniają w systemie (kosz, tapeta, radia, motyw…), uruchamiaj tylko za zgodą.
 
 ## Architektura
-- `main.js`: okno doku i IPC.
+- `main.js`: okna doku i IPC.
+  - **Jedno okno na monitor** (`docks`: id ekranu → okno; `syncDocks` przy podłączaniu i odłączaniu monitorów). Każde okno to osobny renderer (+35–40 MB RAM na każdy dodatkowy monitor).
+    - Okno na głównym monitorze dostaje `?primary=1` (`IS_PRIMARY` w `core.js`) i tylko ono uruchamia `runInsights`.
+    - `store:set` rozsyła zmianę do pozostałych okien (zdarzenie `store`, `takeStore` w `core.js`). Bez tego nieaktualna kopia `S` w drugim oknie nadpisałaby zmianę.
+    - IPC `dock` i `pick` działają na oknie nadawcy (`BrowserWindow.fromWebContents`).
+    - Pełny ekran chowa dok tylko na swoim monitorze (helper podaje `fsRect`).
+    - Helper ukrywa wszystkie paski (`Shell_TrayWnd` i `Shell_SecondaryTrayWnd`) i trzyma AppBar osobno dla każdego okna.
+    - Na PC autora jest jeden monitor: układ wielomonitorowy nie był testowany na żywo.
   - Okno jest przezroczyste, zawsze na wierzchu i **przepuszcza kliknięcia** (`setIgnoreMouseEvents` z `forward`).
   - Wysokość okna to `dockH + PANEL_SPACE` (600 px), przyklejone do dolnej albo górnej krawędzi. **Menu i karty muszą się zmieścić w tych ~600 px** (dlatego `#menu.winx` jest zagęszczone).
   - Uruchamia helpera i rozmawia z nim przez stdin/stdout (`hcall`, timeout 12 s).

@@ -16,17 +16,6 @@ const PROVIDERS = {
 };
 const winLine = (label, w, dayFmt) => w ? `<span class="stack"><small>${label}</small><b>${dayFmt ? fmt.date(new Date(w.resetsAt), { weekday: 'short', hour: 'numeric' }) : fmt.dur((w.resetsAt - Date.now()) / 1000)}</b></span>${ui.ring(w.pct, Math.round(w.pct) + '%', { size: 30, color: warnColor(w.pct) })}` : '';
 const winCard = d => ui.kv([d.session && ['Sesja (5h)', `${Math.round(d.session.pct)}% · reset ${fmt.when(d.session.resetsAt)}`], d.weekly && ['Tydzień', `${Math.round(d.weekly.pct)}% · reset ${fmt.when(d.weekly.resetsAt)}`], d.topModel && ['Najczęstszy model', esc(d.topModel)], d.tokens5h && ['Tokeny (5h)', fmt.num(d.tokens5h)]]);
-// "At this pace the limit runs out before it resets" – the dock steps in before you have to check.
-function paceAlert(name, d) {
-  const out = [];
-  for (const [k, label, len] of [['session', 'sesyjny', 5 * 3600e3], ['weekly', 'tygodniowy', 7 * 864e5]]) {
-    const w = d?.[k];
-    if (!w?.resetsAt || w.pct < 20) continue;
-    const end = Series.runout(w.pct, w.resetsAt - len);
-    if (end && end < w.resetsAt) out.push({ key: `${name}${k}${w.resetsAt}`, title: `Limit ${label} ${name} skończy się ${fmt.when(end)}`, sub: `W tym tempie · reset ${fmt.when(w.resetsAt)}`, every: 12 * 3600e3 });
-  }
-  return out;
-}
 const localNote = cli => `Czyta logowanie ${cli} zapisane na tym PC – tylko do odczytu, prosto u dostawcy. Bez zainstalowanego ${cli} kafelek pokazuje próbkę.</small>${allowHtml()}<small>`;
 
 // one plan, two rings side by side: the 5-hour window and the week, usage inside, time to reset below
@@ -44,22 +33,22 @@ def({ id: 'ai-limits', cat: 'AI', name: 'Limity AI', desc: 'Limit 5-godzinny i t
   card: (d, ctx) => `<div class="rings">${WINS.map(([k, label]) => d[k] ? `<div><small>${label}</small>${ui.ring(d[k].pct, Math.round(d[k].pct) + '%', { size: 96, stroke: 9, color: warnColor(d[k].pct) })}<small>reset za <b>${resetIn(d[k])}</b></small></div>` : '').join('')}</div>
     ${d.err && !d.stale ? `<p class="errline">Błąd: ${esc(d.err)}</p>` : ''}${d.stale ? `<small class="muted">Ostatni udany odczyt ${fmt.rel(d.at)} – ${esc(d.err || 'serwer chwilowo nie odpowiada')}</small>` : ''}
     <select data-change="a">${Object.entries(PROVIDERS).map(([id, p]) => `<option value="${id}" ${ctx.cfg.a === id ? 'selected' : ''}>${p.name}</option>`).join('')}</select>${allowHtml()}`,
-  insight: (d, ctx) => paceAlert(PROVIDERS[ctx.cfg.a].name, d),
+
   act: { a: (ctx, el) => { el.blur(); ctx.cfg.a = el.value; ctx.save(); ctx.refresh(); } } });
 
 def({ id: 'claude-usage', cat: 'AI', name: 'Claude – użycie', desc: 'Twój limit sesji Claude i kiedy się zresetuje.', w: 2.4, every: 60e3,
   data: () => local('claude').then(d => d?.session ? d : null), sample: PROVIDERS.claude.sample,
-  tile: d => winLine('Sesja', d.session), card: d => winCard(d) + `<small class="muted">${localNote('Claude Code')}</small>`, insight: d => paceAlert('Claude', d) });
+  tile: d => winLine('Sesja', d.session), card: d => winCard(d) + `<small class="muted">${localNote('Claude Code')}</small>` });
 
 def({ id: 'claude-plan', cat: 'AI', name: 'Plan Claude', desc: 'Limity sesji i tygodnia Claude, plus Twój najczęściej używany model.', w: 4, every: 60e3,
   data: () => local('claude'), sample: PROVIDERS.claude.sample,
   tile: d => winLine('Sesja', d.session) + winLine('Tydzień', d.weekly, true) + (d.topModel ? ui.stack(esc(d.topModel.replace(/^claude-/, '')), 'model') : ''),
-  card: d => winCard(d) + `<small class="muted">${localNote('Claude Code')}</small>`, insight: d => paceAlert('Claude', d) });
+  card: d => winCard(d) + `<small class="muted">${localNote('Claude Code')}</small>` });
 
 def({ id: 'chatgpt', cat: 'AI', name: 'ChatGPT – użycie', desc: 'Limity Codex w Twoim planie ChatGPT: okno 5-godzinne i tygodniowe.', w: 3.4, every: 60e3,
   data: () => local('codex'), sample: PROVIDERS.codex.sample,
   tile: d => winLine('Sesja', d.session) + winLine('Tydzień', d.weekly, true),
-  card: d => winCard(d) + `<small class="muted">${localNote('Codex CLI')} Dane z ostatniej sesji Codex.</small>`, insight: d => paceAlert('ChatGPT', d) });
+  card: d => winCard(d) + `<small class="muted">${localNote('Codex CLI')} Dane z ostatniej sesji Codex.</small>` });
 
 def({ id: 'gemini', cat: 'AI', name: 'Gemini – użycie', desc: 'Dzienny limit Gemini CLI.', w: 2.4, every: 60e3, defaults: { quota: 1000 },
   data: ctx => PROVIDERS.gemini.load(ctx), sample: PROVIDERS.gemini.sample,

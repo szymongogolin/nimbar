@@ -499,11 +499,25 @@ async function boot() {
   secrets = new Set(await api.secretList());
   info = await api.info();
   api.on('update', pct => { if (!updState?.busy) return; updState.msg = `Pobieram… ${pct}%`; const m = $('#updMsg'); if (m) m.textContent = updState.msg; });
+  api.on('store', takeStore);
   applySettings();
   wire();
   rebuildDock();
-  setInterval(runInsights, 60e3);
+  // with several monitors every dock runs the widgets, but only the primary one raises alerts
+  if (IS_PRIMARY) { setInterval(runInsights, 60e3); setTimeout(runInsights, 8000); }
   setInterval(() => api.purge?.(), 120e3); // the clock re-renders every second: without this the renderer creeps up ~1 MB a minute
-  setTimeout(runInsights, 8000);
+}
+// main.js passes ?primary=1 to the dock on the primary monitor; the browser preview has no query and counts as primary
+const IS_PRIMARY = !location.protocol.startsWith('file') || new URLSearchParams(location.search).has('primary');
+// A dock on another monitor saved a key: take it, or this dock's next save of that key would undo the change.
+function takeStore({ k, v }) {
+  if (!(k in S)) return;
+  S[k] = k === 'settings' ? { ...DEFAULT_SETTINGS, ...v } : v;
+  if (k === 'settings') applySettings();
+  if (k === 'widgets') rebuildDock();
+  if (k === 'cfg') { inst.forEach(it => { it.cfg = { ...(it.d.defaults || {}), ...(S.cfg[it.uid] || {}) }; }); if (typeof order !== 'undefined') order = []; } // apps.js keeps the icon order apart
+  if (k === 'conn' || k === 'cal') inst.forEach(update);
+  inst.forEach(it => { it.html = null; renderTile(it); });
+  if (panelKey && !panel().contains(document.activeElement)) renderPanel(true); // not under the cursor of someone typing here
 }
 window.addEventListener('DOMContentLoaded', boot);

@@ -175,6 +175,7 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
     const pinned = S.pinned.map(p => ({ path: p, pinned: true, wins: wins.filter(w => same(keyOf(w), p)) }));
     const rest = [];
     for (const w of wins) {
+      if (/\\~ns\w*\.tmp\\/i.test(w.path || '')) continue; // NSIS installer/uninstaller stub (%TEMP%\~nsuA.tmp\Un_A.exe) during an update
       const k = keyOf(w);
       if (S.pinned.some(p => same(p, k))) continue;
       const g = rest.find(r => same(r.path, k));
