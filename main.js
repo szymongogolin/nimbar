@@ -49,7 +49,7 @@ function startHelper() {
   if (!fs.existsSync(exe)) return console.warn('nimbar-helper.exe missing: run "npm run build:helper"');
   // detached: keeps the helper out of libuv's kill-on-close job, so it outlives a crash long enough to restore the taskbar
   helper = spawn(exe, [String(process.pid)], { windowsHide: true, detached: true });
-  lastBar = null; // a fresh helper holds no AppBar yet
+  for (const w of docks.values()) w.lastBar = null; // a fresh helper holds no AppBar yet
   helper.stdout.setEncoding('utf8');
   helper.stdout.on('data', d => {
     hbuf += d;
@@ -82,67 +82,84 @@ function hcall(cmd, args = {}) {
 const hideTaskbarOn = () => settings().hideTaskbar && !KEEP_TASKBAR;
 function applyTaskbar() { if (helper) hcall('taskbar', { hide: hideTaskbarOn() }).catch(() => {}); }
 
-let fullscreenHidden = false;
 function onHelperEvent(ev, data) {
-  if (ev === 'windows') return win?.webContents.send('windows', data); // pushed by the helper the moment windows change
-  if (ev === 'saver') return win?.webContents.send('saver', data); // energy saver switched (from the dock or Quick Settings)
+  if (ev === 'windows') return sendAll('windows', data); // pushed by the helper the moment windows change
+  if (ev === 'saver') return sendAll('saver', data); // energy saver switched (from the dock or Quick Settings)
   if (ev !== 'tick') return;
   store.screen = screentime.addTick(store.screen || {}, new Date(), data.exe, data.idleMs);
   saveScreen();
-  if (win && data.fullscreen !== fullscreenHidden) {
-    fullscreenHidden = data.fullscreen;
-    fullscreenHidden ? win.hide() : win.showInactive();
+  // a fullscreen window (game, video) hides only the dock on its own monitor
+  const fsDisplay = data.fullscreen && data.fsRect ? screen.getDisplayMatching(screen.screenToDipRect(null, data.fsRect)).id : null;
+  for (const [id, w] of docks) {
+    const hide = id === fsDisplay;
+    if (hide !== !!w.fsHidden) { w.fsHidden = hide; hide ? w.hide() : w.showInactive(); }
+    // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
+    if (!hide) { const d = displayOf(id), g = d && geometry(d), b = w.getBounds(); if (g && ['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow(id); }
   }
-  // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
-  if (win && !fullscreenHidden) {
-    const g = geometry(), b = win.getBounds();
-    if (['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow();
-  }
-  win?.webContents.send('tick', data);
+  sendAll('tick', data);
 }
 
-// ---------- dock window ----------
-let win;
-function geometry() {
+// ---------- dock windows: one per monitor, the primary one first ----------
+const docks = new Map(); // display id -> BrowserWindow
+let primaryId = null;
+const sendAll = (ch, data) => { for (const w of docks.values()) w.webContents.send(ch, data); };
+const displayOf = id => screen.getAllDisplays().find(d => d.id === id);
+const hwndOf = w => w.getNativeWindowHandle().readBigUInt64LE().toString();
+function geometry(d) {
   const s = settings();
-  const d = screen.getPrimaryDisplay();
   const area = hideTaskbarOn() ? d.bounds : d.workArea;
   const dockH = SIZES[s.size] + 12; // tile + 2x4px dock padding + 2px gap at the screen edge + 2px gap to windows above (--dock in style.css)
   const h = dockH + PANEL_SPACE;
   return { x: area.x, width: area.width, height: h, y: s.edge === 'top' ? area.y : area.y + area.height - h, dockH, display: d };
 }
-function placeWindow() {
-  if (!win) return;
-  const g = geometry();
-  win.setBounds({ x: g.x, y: g.y, width: g.width, height: g.height });
+function placeWindow(id) {
+  const w = docks.get(id), d = displayOf(id);
+  if (!w || !d) return;
+  const g = geometry(d);
+  w.setBounds({ x: g.x, y: g.y, width: g.width, height: g.height });
   // Reserve screen space so maximized windows stop at the dock (helper subtracts the hidden taskbar's own strip).
-  const key = hideTaskbarOn() ? `${settings().edge}:${g.dockH}` : 'none';
-  if (!helper || key === lastBar) return;
-  lastBar = key;
-  if (key === 'none') hcall('appbarRemove').catch(() => {});
-  else hcall('appbar', { hwnd: win.getNativeWindowHandle().readBigUInt64LE().toString(), edge: settings().edge, height: Math.round(g.dockH * g.display.scaleFactor) })
+  const key = hideTaskbarOn() ? `${settings().edge}:${g.dockH}:${d.scaleFactor}` : 'none';
+  if (!helper || key === w.lastBar) return;
+  w.lastBar = key;
+  if (key === 'none') hcall('appbarRemove', { hwnd: hwndOf(w) }).catch(() => {});
+  else hcall('appbar', { hwnd: hwndOf(w), edge: settings().edge, height: Math.round(g.dockH * d.scaleFactor) })
     .then(r => process.env.NIMBAR_DEBUG && console.log('appbar', JSON.stringify(r))).catch(e => console.warn('appbar', e.message));
 }
-let lastBar = null;
-function createWindow() {
-  win = new BrowserWindow({
+const placeAll = () => { for (const id of docks.keys()) placeWindow(id); };
+function createWindow(d) {
+  const w = new BrowserWindow({
     transparent: true, frame: false, resizable: false, movable: false, skipTaskbar: true, alwaysOnTop: true,
     hasShadow: false, show: false, title: 'nimbar', backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
   });
-  win.setAlwaysOnTop(true, 'pop-up-menu');
-  win.setIgnoreMouseEvents(true, { forward: true });
-  placeWindow();
-  setTimeout(placeWindow, 1500); // helper may start after the window; register the AppBar once it is up
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  win.once('ready-to-show', () => { win.showInactive(); if (process.env.NIMBAR_DEBUG) console.log('shown', win.isVisible(), JSON.stringify(win.getBounds()), 'hwnd', win.getNativeWindowHandle().readBigUInt64LE().toString()); });  win.on('blur', () => win.webContents.send('blur'));
-  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
-  win.webContents.on('will-navigate', e => e.preventDefault());
-  // restoring the taskbar on quit fires display-metrics-changed after the window is gone
-  win.on('closed', () => { win = null; });
-  screen.on('display-metrics-changed', placeWindow);
-  screen.on('display-added', placeWindow);
-  screen.on('display-removed', placeWindow);
+  docks.set(d.id, w);
+  w.setAlwaysOnTop(true, 'pop-up-menu');
+  w.setIgnoreMouseEvents(true, { forward: true });
+  placeWindow(d.id);
+  setTimeout(() => placeWindow(d.id), 1500); // helper may start after the window; register the AppBar once it is up
+  // the primary dock alone shows notifications, so they don't pop up once per monitor
+  w.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query: d.id === primaryId ? { primary: '1' } : {} });
+  w.once('ready-to-show', () => { w.showInactive(); if (process.env.NIMBAR_DEBUG) console.log('shown', d.id, JSON.stringify(w.getBounds()), 'hwnd', hwndOf(w)); });
+  w.on('blur', () => w.webContents.send('blur'));
+  w.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  w.webContents.on('will-navigate', e => e.preventDefault());
+  // restoring the taskbar on quit fires display-metrics-changed after the windows are gone
+  w.on('closed', () => { if (docks.get(d.id) === w) docks.delete(d.id); });
+}
+// one dock per connected monitor; a monitor that goes away takes its dock (and AppBar) with it
+function syncDocks() {
+  if (quitting) return;
+  const ds = screen.getAllDisplays(), prim = screen.getPrimaryDisplay().id;
+  for (const [id, w] of docks) if (!ds.some(d => d.id === id) || (id === prim) !== (id === primaryId)) { hcall('appbarRemove', { hwnd: hwndOf(w) }).catch(() => {}); w.destroy(); docks.delete(id); }
+  primaryId = prim;
+  for (const d of [...ds].sort((a, b) => (b.id === prim) - (a.id === prim))) if (!docks.has(d.id)) createWindow(d);
+  placeAll();
+}
+function createWindows() {
+  syncDocks();
+  screen.on('display-metrics-changed', placeAll);
+  screen.on('display-added', syncDocks);
+  screen.on('display-removed', syncDocks);
 }
 
 // ---------- system stats ----------
@@ -170,11 +187,13 @@ function getSecret(k) {
 const iconCache = new Map(); // the renderer also keeps icons across restarts (apps.js), so known apps never get here
 
 ipcMain.handle('store:get', () => ({ ...store, screen: undefined }));
-ipcMain.handle('store:set', (_, k, v) => {
+ipcMain.handle('store:set', (e, k, v) => {
   if (k === 'screen') return false; // owned by the main process
   store[k] = v; saveStore();
+  // every monitor's dock keeps its own copy of the state; the others take the change, or their next save would undo it
+  for (const w of docks.values()) if (w.webContents !== e.sender) w.webContents.send('store', { k, v });
   if (k === 'settings') {
-    applyTaskbar(); placeWindow();
+    applyTaskbar(); placeAll();
     applyLogin(); // fixed Run-key name 'nimbar', so build/installer.nsh can remove it
   }
   return true;
@@ -242,11 +261,11 @@ ipcMain.handle('recent', () => {
       .filter(x => x.target);
   } catch { return []; }
 });
-ipcMain.handle('pick', async (_, kind) => {
+ipcMain.handle('pick', async (e, kind) => {
   const opts = kind === 'folder'
     ? { properties: ['openDirectory'] }
     : { properties: ['openFile'], filters: [{ name: 'Programy i skróty', extensions: ['exe', 'lnk', 'url', 'bat', 'cmd'] }] };
-  const r = await dialog.showOpenDialog(win, opts);
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), opts);
   return r.canceled ? null : r.filePaths[0];
 });
 ipcMain.handle('images', (_, dir) => {
@@ -268,6 +287,7 @@ ipcMain.handle('images', (_, dir) => {
 v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc');
 let gcTimer; const gcSoon = () => { clearTimeout(gcTimer); gcTimer = setTimeout(gc, 2000); };
+setInterval(gc, 120e3).unref(); // like the renderer's purge: icon and IPC garbage would otherwise sit in the heap for minutes
 ipcMain.handle('ai', async (_, kind) => { try { return await aiLocal.read(kind); } finally { gcSoon(); } });
 
 // ---------- updates from GitHub releases ----------
@@ -296,7 +316,7 @@ ipcMain.handle('update:install', async () => {
       const { done, value } = await reader.read(); if (done) break;
       hash.update(value); got += value.length;
       if (!out.write(value)) await new Promise(res => out.once('drain', res));
-      const pct = Math.floor(got / release.size * 100); if (pct !== shown) { shown = pct; win?.webContents.send('update', pct); }
+      const pct = Math.floor(got / release.size * 100); if (pct !== shown) { shown = pct; sendAll('update', pct); }
     }
     await new Promise((res, rej) => out.end(err => err ? rej(err) : res()));
     // shortcut: no code signing; the SHA-256 GitHub reports for the asset is the integrity check (skipped on old assets without one)
@@ -323,9 +343,10 @@ ipcMain.handle('taskbarPins', () => {
     return /^(file explorer|eksplorator)/i.test(f) ? path.join(process.env.WINDIR || 'C:\\Windows', 'explorer.exe') : lnk;
   });
 });
-ipcMain.handle('dock', (_, what, v) => {
-  if (what === 'interactive') win.setIgnoreMouseEvents(!v, { forward: true });
-  if (what === 'focus') win.focus();
+ipcMain.handle('dock', (e, what, v) => {
+  const win = BrowserWindow.fromWebContents(e.sender); // the dock on the monitor that asked
+  if (what === 'interactive') win?.setIgnoreMouseEvents(!v, { forward: true });
+  if (what === 'focus') win?.focus();
   if (what === 'quit') app.quit();
   return true;
 });
@@ -339,8 +360,8 @@ const takeInstallerChoice = () => {
   const f = path.join(path.dirname(process.execPath), 'autostart-choice');
   try { const v = fs.readFileSync(f, 'utf8').trim(); fs.unlinkSync(f); store.settings = { ...store.settings, login: v === '1' }; saveStore(); } catch {}
 };
-app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindow(); });
-app.on('second-instance', () => win?.showInactive());
+app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindows(); });
+app.on('second-instance', () => { for (const w of docks.values()) w.showInactive(); });
 app.on('before-quit', () => {
   quitting = true;
   clearTimeout(saveTimer); clearTimeout(screenTimer);
