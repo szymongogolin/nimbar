@@ -289,7 +289,12 @@ ipcMain.handle('info', () => ({ version: app.getVersion(), keepTaskbar: KEEP_TAS
 // unpackaged, the exe is electron.exe and needs the app folder as its argument
 const applyLogin = () => app.setLoginItemSettings({ openAtLogin: !!settings().login, name: 'nimbar', path: process.execPath, args: app.isPackaged ? [] : [path.resolve(__dirname)] });
 // re-applied at start: an older uninstaller run during an update removes the Run entry
-app.whenReady().then(() => { if (app.isPackaged) applyLogin(); startHelper(); createWindow(); });
+// the installer's "start with Windows" checkbox leaves its choice here (build/installer.nsh); adopted once
+const takeInstallerChoice = () => {
+  const f = path.join(path.dirname(process.execPath), 'autostart-choice');
+  try { const v = fs.readFileSync(f, 'utf8').trim(); fs.unlinkSync(f); store.settings = { ...store.settings, login: v === '1' }; saveStore(); } catch {}
+};
+app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindow(); });
 app.on('second-instance', () => win?.showInactive());
 app.on('before-quit', () => {
   quitting = true;
