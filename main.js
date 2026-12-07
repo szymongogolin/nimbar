@@ -1,5 +1,5 @@
 // nimbar main process: dock window, helper bridge, local store, secrets, HTTP proxy.
-const { app, BrowserWindow, ipcMain, screen, shell, safeStorage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, screen, shell, safeStorage, dialog, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -12,6 +12,10 @@ if (!app.requestSingleInstanceLock()) app.quit();
 // a small dock needs no GPU acceleration: software compositing draws it fine and the GPU process shrinks by ~100 MB
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,HardwareMediaKeyHandling,MediaSessionService');
+// run the (software) GPU compositor and the network service as threads of the main process: two processes fewer, ~25 MB.
+// The network service then also serves main's net.fetch (widget HTTP, AI limits) without a process of its own.
+app.commandLine.appendSwitch('in-process-gpu');
+app.commandLine.appendSwitch('enable-features', 'NetworkServiceInProcess2');
 
 const DATA = app.getPath('userData');
 const STORE = path.join(DATA, 'store.json');
@@ -28,6 +32,10 @@ let store = readJson(STORE, {});
 let secrets = readJson(SECRETS, {});
 let saveTimer;
 const saveStore = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => writeJsonAtomic(STORE, store), 400); };
+// screen time ticks every second: writing the whole store that often kept the disk (and Defender) busy for nothing.
+// shortcut: a crash loses up to 30 s of screen time
+let screenTimer;
+const saveScreen = () => { screenTimer ??= setTimeout(() => { screenTimer = null; writeJsonAtomic(STORE, store); }, 30000); };
 const settings = () => ({ size: 'M', edge: 'bottom', hideTaskbar: true, ...(store.settings || {}) });
 
 // ---------- helper bridge ----------
@@ -79,7 +87,7 @@ function onHelperEvent(ev, data) {
   if (ev === 'saver') return win?.webContents.send('saver', data); // energy saver switched (from the dock or Quick Settings)
   if (ev !== 'tick') return;
   store.screen = screentime.addTick(store.screen || {}, new Date(), data.exe, data.idleMs);
-  saveStore();
+  saveScreen();
   if (win && data.fullscreen !== fullscreenHidden) {
     fullscreenHidden = data.fullscreen;
     fullscreenHidden ? win.hide() : win.showInactive();
@@ -158,7 +166,7 @@ function getSecret(k) {
   if (!v) return null;
   try { return safeStorage.decryptString(Buffer.from(v, 'base64')); } catch { return null; }
 }
-const iconCache = new Map();
+const iconCache = new Map(); // the renderer also keeps icons across restarts (apps.js), so known apps never get here
 
 ipcMain.handle('store:get', () => ({ ...store, screen: undefined }));
 ipcMain.handle('store:set', (_, k, v) => {
@@ -183,7 +191,8 @@ ipcMain.handle('http', async (_, req) => {
   if (url.protocol !== 'https:') throw new Error('only https URLs');
   const subst = s => secretsLib.substitute(s, url.hostname, getSecret);
   const headers = Object.fromEntries(Object.entries(req.headers || {}).map(([k, v]) => [k, subst(v)]));
-  const r = await fetch(subst(req.url), { method: req.method || 'GET', headers, body: subst(req.body), signal: AbortSignal.timeout(15000) });
+  // net.fetch (Chromium's stack), not Node's fetch: loading undici cost the main process ~38 MB
+  const r = await net.fetch(subst(req.url), { method: req.method || 'GET', headers, body: subst(req.body), signal: AbortSignal.timeout(15000) });
   return { status: r.status, ok: r.ok, text: await r.text() };
 });
 ipcMain.handle('helper', (_, cmd, args) => {
@@ -284,7 +293,7 @@ app.whenReady().then(() => { if (app.isPackaged) applyLogin(); startHelper(); cr
 app.on('second-instance', () => win?.showInactive());
 app.on('before-quit', () => {
   quitting = true;
-  clearTimeout(saveTimer);
+  clearTimeout(saveTimer); clearTimeout(screenTimer);
   try { writeJsonAtomic(STORE, store); } catch {}
   if (helper) { try { helper.stdin.end(); } catch {} } // helper restores the taskbar on stdin close
 });

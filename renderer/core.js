@@ -197,7 +197,11 @@ function closePanel() {
   panelKey = null;
   panel().hidden = true;
   panel().innerHTML = '';
+  tidy();
 }
+// a few seconds after a panel or menu closes, hand back the memory it used: the dock then idles for hours
+let tidyTimer;
+const tidy = () => { clearTimeout(tidyTimer); tidyTimer = setTimeout(() => api.purge?.(), 3000); };
 
 function renderPanel(force) {
   const p = panel();
@@ -292,6 +296,7 @@ function showMenu(x, y, items, cls = '') {
 const hideMenu = () => {
   const m = $('#menu');
   if (m.hidden || m.classList.contains('out')) return;
+  tidy();
   if (!m.matches('.peek, .tray') || matchMedia('(prefers-reduced-motion: reduce)').matches) { m.hidden = true; return; }
   m.classList.add('out');
   m._t = setTimeout(() => { m.hidden = true; m.classList.remove('out'); }, 140);
@@ -473,6 +478,7 @@ async function boot() {
   wire();
   rebuildDock();
   setInterval(runInsights, 60e3);
+  setInterval(() => api.purge?.(), 120e3); // the clock re-renders every second: without this the renderer creeps up ~1 MB a minute
   setTimeout(runInsights, 8000);
 }
 window.addEventListener('DOMContentLoaded', boot);

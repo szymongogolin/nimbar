@@ -1,5 +1,11 @@
 // Apps & files: Start, pinned apps and open windows (the old taskbar's job), plus files, search and commands.
 const icons = new Map(), iconTries = new Map();
+// icons outlive restarts (localStorage, a week, then asked again in case the app changed its icon): asking Windows loads
+// the shell's icon code into the main process and WinRT into the helper for good (~4 MB each), so a start with known apps asks nothing
+const ICON_KEY = 'nimbar-icons', ICON_TTL = 7 * 864e5;
+const savedIcons = (() => { try { return JSON.parse(localStorage.getItem(ICON_KEY)) || {}; } catch { return {}; } })();
+for (const [p, v] of Object.entries(savedIcons)) if (Date.now() - v.t < ICON_TTL) icons.set(p, v.u); else delete savedIcons[p];
+const keepIcon = (p, u) => { savedIcons[p] = { u, t: Date.now() }; try { localStorage.setItem(ICON_KEY, JSON.stringify(savedIcons)); } catch {} };
 // Exe icons come from Windows (app.getFileIcon). Packaged apps (new Teams, Settings, Store apps) ship no usable exe icon
 // and shell apps such as Control Panel share explorer.exe, so for those the helper gives the Start logo or window icon.
 const PACKAGED = /\\(WindowsApps|SystemApps|ImmersiveControlPanel)\\/i;
@@ -14,7 +20,7 @@ function iconOf(path, ctx, hwnd) {
       : HOSTS.test(path) && hwnd ? fromWin().then(u => u || api.icon(path))
       : api.icon(path).then(u => u || fromWin())) // null for exes with only the generic icon (Task Manager)
       .catch(() => null).then(u => {
-        if (u) { icons.set(path, u); iconTries.delete(path); return ctx?.render(); }
+        if (u) { icons.set(path, u); keepIcon(path, u); iconTries.delete(path); return ctx?.render(); }
         if (!hwnd) return icons.delete(path); // retry once a window gives an hwnd
         // some apps (Task Manager) set their window icon only after the window shows: ask again a few times
         const n = (iconTries.get(path) || 0) + 1; iconTries.set(path, n);

@@ -24,11 +24,11 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
     - `*.msc` otwiera przez `openPath` z System32 (ShellExecute, żeby zadziałało UAC);
     - resztę uruchamia przez `spawn(cmd, args)`; polecenia z argumentami mają ukryte okno konsoli.
   - Ikony: `app.getFileIcon`. Exe bez własnej ikony (np. Menedżer zadań) dostają ikonę ogólną. Wykrywamy to przez porównanie z ikoną pustego tymczasowego `.exe` i wtedy zwracamy `null`, a renderer bierze ikonę okna z helpera (`appIcon`, WM_GETICON).
-  - Oszczędzanie RAM: `app.disableHardwareAcceleration()`, `disable-features=…`, `spellcheck:false`.
+  - Oszczędzanie RAM: `app.disableHardwareAcceleration()`, `in-process-gpu`, `enable-features=NetworkServiceInProcess2` (tylko 2 procesy nimbar), `disable-features=…`, `spellcheck:false`.
 - `preload.js`: `window.api`. Zdarzenia z main: `tick`, `blur`, `windows`, `saver`.
 - `lib/ai-local.js`: limity AI z lokalnych CLI.
   - Claude: endpoint `api.anthropic.com/api/oauth/usage` z tokenem z `.credentials.json` i nagłówkiem User-Agent `claude-cli/…`.
-  - Transkrypty `~/.claude/projects` czyta **przyrostowo** (cache rozmiaru per plik). Wczytywanie całych plików kosztowało ok. 150 MB RAM.
+  - Transkrypty `~/.claude/projects` czyta **przyrostowo** (cache rozmiaru per plik), `readSync` do jednego bufora; na string zamienia tylko linie z `"usage"`.
 - `lib/secrets.js` (DPAPI) i `lib/screentime.js`.
 - `renderer/`: zwykłe skrypty (bez modułów) ładowane po kolei w `index.html`: `mock.js`, `lib/*`, `core.js`, `widgets/*.js`.
 - `helper/Program.cs`: protokół JSON-lines, jedno żądanie na linię: `{id, cmd, args}` → `{id, ok, result|error}`.
@@ -44,6 +44,17 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
 - **Menu Win+X:** nie da się go przesunąć nad logo w doku. Jest przypięte do przycisku Start ukrytego paska, a Explorer przez ok. 1,1 s po otwarciu cofa każdą zmianę pozycji, co daje miganie. Dlatego prawy klik na logo Start rysuje **własne menu** z pozycjami Win+X (`apps.js`, hak `menu`).
 - **PowerShell przy edycji JS:** `"…${x}…"` w podwójnych cudzysłowach zjada interpolację JS. Do edycji używaj narzędzia Edit. Pliki mają mieszane końce linii (CRLF/LF).
 - **`data-change="X"`** wywołuje `act[X]`. Nazwy akcji nie mogą się kłócić (checkbox „desk” odpalał kiedyś Win+D, stąd `deskOpt`).
+- **RAM w procesie głównym (zmierzone):**
+  - Node `fetch` ładuje undici: +38 MB. Używaj `net.fetch` z Electrona.
+  - `readline`/`fs.promises` na ~150 MB transkryptów zostawiały +100/+34 MB. `fs.readSync` zostawia ~0.
+- **CPU helpera (zmierzone):**
+  - `MMDevice.FriendlyName` z NAudio kosztuje ~190 ms na odczyt (mikser woła co 4 s): nazwy są w cache (`DevName`).
+  - `Process.GetProcessById(...).ProcessName` robi migawkę wszystkich procesów: używaj `ExePath`.
+- **Helper bez `EnableCompressionInSingleFile`:** skompresowany exe rozpakowuje biblioteki do RAM (39 MB zamiast 14 MB). `TieredCompilation=false` daje −1,5 MB. ReadyToRun, osobne DLL, HeapCompact i rozmiar gen0 nic nie dają.
+- **Ikony aplikacji** renderer trzyma w `localStorage['nimbar-icons']` (7 dni). Pierwsze pytanie o ikonę ładuje na stałe kod powłoki do procesu głównego i WinRT do helpera (~4 MB każde).
+- **Renderer oddaje pamięć** przez `api.purge()` (`webFrame.clearCache()`): 3 s po zamknięciu panelu lub menu i co 2 min. Bez tego rośnie ~1 MB/min (zegar co sekundę).
+- **Czas ekranu** zapisuje `store.json` najwyżej co 30 s (`saveScreen`), nie przy każdym ticku.
+- **Sprawdzone i bezużyteczne przełączniki Chromium:** `single-process` (crash), `num-raster-threads`, `enable-low-end-device-mode`, flagi V8 (`lite-mode`, `jitless`, `optimize-for-size`, `max-semi-space-size`, `single-threaded-gc`). Niższe okno daje netto ~3 MB, ale wymaga zmiany rozmiaru przy panelach.
 - **Battery API:** `dischargingTime` przez kilka minut po odłączeniu zasilacza ma wartość `Infinity` (Windows jeszcze szacuje). UI pokazuje wtedy „Szacuję czas pracy…”.
 - **Token Claude Code** w `.credentials.json` odświeża tylko CLI `claude`. Aplikacja desktopowa Claude go nie odświeża, więc widżet pokazuje „Token wygasł”. Obejście: uruchomić `claude` w terminalu. Trwałe rozwiązanie (nimbar sam odświeża token albo `claude setup-token`) czeka na decyzję użytkownika.
 
@@ -80,4 +91,5 @@ Widżet aplikacji (`apps.js`):
   - Weryfikacja: poszukaj charakterystycznego fragmentu nowego kodu w tekście `%LOCALAPPDATA%\Programs\nimbar\resources\app.asar`.
   - Błąd „Lock file is already being held” przy budowie: po prostu ponów.
 - **Test pojedynczej komendy helpera:** uruchom `%LOCALAPPDATA%\Programs\nimbar\resources\helper\nimbar-helper.exe` z przekierowanym stdin/stdout, wyślij linię JSON i przeczytaj odpowiedź. Używaj tylko komend tylko do odczytu, a przed testem upewnij się, że nimbar nie działa.
-- **Pomiar RAM:** suma prywatnej pamięci procesów `nimbar` + `nimbar-helper`. Ostatnio ok. 184 MB (przedtem ok. 320 MB).
+- **Pomiar RAM:** suma `PrivateMemorySize64` procesów `nimbar` + `nimbar-helper` (Menedżer zadań pokazuje mniej: prywatny zestaw roboczy). Historia: ok. 320 → 184 → 109,7 MB (12.2026, Menedżer zadań 79,7 MB).
+  - Stanowisko bez uruchamiania nimbar: osobne Electron ładujące `renderer/` z prawdziwym `preload.js` i atrapami `ipcMain`, mierzone przez `app.getAppMetrics()`. Helper osobno ze skryptem wysyłającym komendy na stdin.
