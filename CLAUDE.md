@@ -58,6 +58,14 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
 - **Battery API:** `dischargingTime` przez kilka minut po odłączeniu zasilacza ma wartość `Infinity` (Windows jeszcze szacuje). UI pokazuje wtedy „Szacuję czas pracy…”.
 - **Token Claude Code** w `.credentials.json` odświeża tylko CLI `claude`. Aplikacja desktopowa Claude go nie odświeża, więc widżet pokazuje „Token wygasł”. Obejście: uruchomić `claude` w terminalu. Trwałe rozwiązanie (nimbar sam odświeża token albo `claude setup-token`) czeka na decyzję użytkownika.
 
+- **Aktualizacje** (`update:check` / `update:install` w `main.js`, sekcja w Ustawieniach):
+  - biorą najnowszy release z GitHuba (`szymongogolin/nimbar`); działa tylko przy **publicznym** repo (prywatne daje 404);
+  - plik `.exe` z release'u jest sprawdzany sumą `sha256` z API GitHuba;
+  - instalator NSIS przy aktualizacji zabija wszystkie procesy z folderu instalacji, także helpera (pasek zostałby ukryty). Dlatego ukryty PowerShell czeka, aż nimbar i helper same się zamkną, i dopiero wtedy uruchamia `/S --updated --force-run`;
+  - wydanie: podbij `version` w `package.json`, `npm run dist`, potem `gh release create vX.Y.Z` z plikiem `nimbar-Setup-X.Y.Z.exe` (bez spacji w nazwie).
+- **Instalator** (`build/installer.nsh`): strona z checkboxem autostartu. Wybór trafia do `$INSTDIRutostart-choice`, `main.js` przy pierwszym starcie przenosi go do `settings.login`.
+- **GC w procesie głównym:** po odczycie transkryptów AI zostaje ~9 MB śmieci V8; `gcSoon()` (wymuszony GC 2 s później, `--expose-gc`) zbija main z ~42 do ~34 MB.
+
 ## Widżety
 Jeden widżet to `def({...})` w `renderer/widgets/*.js`. Pola:
 - `id`, `cat`, `name`, `desc`, `w`: szerokość w kafelkach;
@@ -86,7 +94,7 @@ Widżet aplikacji (`apps.js`):
   ```powershell
   npm run dist      # helper jako jeden plik exe w bin/helper-dist, potem instalator NSIS przez junction w %TEMP% (ścieżki >260 znaków)
   taskkill /im nimbar.exe   # bez /f, poczekaj aż znikną nimbar i nimbar-helper
-  Start-Process -Wait "dist\nimbar Setup 1.0.1.exe" -ArgumentList '/S'
+  Start-Process -Wait "dist\nimbar Setup <wersja>.exe" -ArgumentList '/S'
   ```
   - Weryfikacja: poszukaj charakterystycznego fragmentu nowego kodu w tekście `%LOCALAPPDATA%\Programs\nimbar\resources\app.asar`.
   - Błąd „Lock file is already being held” przy budowie: po prostu ponów.

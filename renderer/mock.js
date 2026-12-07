@@ -25,6 +25,6 @@
     helper: async (cmd) => helper[cmd] ?? true,
     sys: async () => ({ cpu: 23, mem: { total: 16e9, free: 7e9 }, disk: { total: 512e9, free: 120e9 }, uptime: 9000, cores: 8 }),
     open: async u => console.log('open', u), icon: async () => null, recent: async () => [], pick: async () => null, images: async () => [],
-    ai: async () => null, dock: async () => true, taskbarPins: async () => [], thumbs: async () => ({}), info: async () => ({ version: 'preview', dataDir: 'localStorage' }), on: () => {},
+    ai: async () => null, dock: async () => true, taskbarPins: async () => [], thumbs: async () => ({}), info: async () => ({ version: 'preview', dataDir: 'localStorage' }), updateCheck: async () => ({ current: '1.0.1', latest: '1.0.2', newer: true, size: 175e6 }), updateInstall: async () => ({ error: 'Podgląd: instalacja niedostępna' }), on: () => {},
   };
 })();

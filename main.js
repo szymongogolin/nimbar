@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
+const v8 = require('v8'), vm = require('vm'), crypto = require('crypto');
 const screentime = require('./lib/screentime');
 const aiLocal = require('./lib/ai-local');
 const secretsLib = require('./lib/secrets');
@@ -263,7 +264,51 @@ ipcMain.handle('images', (_, dir) => {
   dirs.forEach(d => walk(d, 0));
   return out;
 });
-ipcMain.handle('ai', (_, kind) => aiLocal.read(kind));
+// reading ~150 MB of transcripts leaves ~9 MB of V8 garbage that V8 keeps for minutes; a full GC 2 s later frees it (measured 42 -> 34 MB)
+v8.setFlagsFromString('--expose-gc');
+const gc = vm.runInNewContext('gc');
+let gcTimer; const gcSoon = () => { clearTimeout(gcTimer); gcTimer = setTimeout(gc, 2000); };
+ipcMain.handle('ai', async (_, kind) => { try { return await aiLocal.read(kind); } finally { gcSoon(); } });
+
+// ---------- updates from GitHub releases ----------
+const REPO = 'szymongogolin/nimbar';
+const verNewer = (a, b) => { const p = v => String(v).replace(/^v/, '').split('.').map(n => parseInt(n) || 0); const x = p(a), y = p(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+let release = null; // last checked release; the renderer never supplies the download URL
+ipcMain.handle('update:check', async () => {
+  try {
+    const r = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'nimbar' } });
+    if (!r.ok) return { error: r.status === 404 ? 'Nie znaleziono wydań na GitHubie' : 'GitHub odpowiedział ' + r.status };
+    const j = await r.json(), a = (j.assets || []).find(x => /\.exe$/i.test(x.name));
+    release = a ? { version: j.tag_name.replace(/^v/, ''), url: a.browser_download_url, name: a.name, size: a.size, digest: a.digest } : null;
+    return { current: app.getVersion(), latest: j.tag_name.replace(/^v/, ''), newer: !!a && verNewer(j.tag_name, app.getVersion()), size: a?.size || 0 };
+  } catch (e) { return { error: 'Brak połączenia z GitHubem' }; }
+});
+ipcMain.handle('update:install', async () => {
+  if (!release || !app.isPackaged) return { error: 'Najpierw sprawdź aktualizacje' };
+  const file = path.join(os.tmpdir(), 'nimbar-update', path.basename(release.name));
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const r = await net.fetch(release.url);
+    if (!r.ok) return { error: 'Pobieranie nie powiodło się (' + r.status + ')' };
+    const hash = crypto.createHash('sha256'), out = fs.createWriteStream(file), reader = r.body.getReader();
+    let got = 0, shown = -1;
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      hash.update(value); got += value.length;
+      if (!out.write(value)) await new Promise(res => out.once('drain', res));
+      const pct = Math.floor(got / release.size * 100); if (pct !== shown) { shown = pct; win?.webContents.send('update', pct); }
+    }
+    await new Promise((res, rej) => out.end(err => err ? rej(err) : res()));
+    // shortcut: no code signing; the SHA-256 GitHub reports for the asset is the integrity check (skipped on old assets without one)
+    if (release.digest && release.digest !== 'sha256:' + hash.digest('hex')) { fs.rmSync(file, { force: true }); return { error: 'Plik uszkodzony (zła suma kontrolna)' }; }
+  } catch (e) { return { error: 'Pobieranie nie powiodło się' }; }
+  // The installer kills every process in the install folder, the helper too (the taskbar would stay hidden), so it starts only
+  // once nimbar has closed by itself. --updated keeps the autostart entry, --force-run starts the new version.
+  const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '${file.replace(/'/g, "''")}' -ArgumentList '/S','--updated','--force-run'`;
+  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  setTimeout(() => app.quit(), 300);
+  return { ok: true };
+});
 // window thumbnails for the taskbar-style peek, captured by the helper ({hwnd: dataUrl}). Minimized windows have none.
 ipcMain.handle('thumbs', (_, hwnds) => hcall('thumbs', { hwnds: (hwnds || []).map(String) }));
 // apps pinned to the Windows taskbar, used as the dock's default pins. The File Explorer pin is a shell item with no
