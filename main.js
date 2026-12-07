@@ -335,8 +335,12 @@ ipcMain.handle('update:install', async () => {
     if (release.digest && release.digest !== 'sha256:' + hash.digest('hex')) { fs.rmSync(file, { force: true }); return { error: 'Plik uszkodzony (zła suma kontrolna)' }; }
   } catch (e) { return { error: 'Pobieranie nie powiodło się' }; }
   // The installer kills every process in the install folder, the helper too (the taskbar would stay hidden), so it starts only
-  // once nimbar has closed by itself. --updated keeps the autostart entry, --force-run starts the new version.
-  const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; Start-Process -FilePath '${file.replace(/'/g, "''")}' -ArgumentList '/S','--updated','--force-run'`;
+  // once nimbar has closed by itself. --updated keeps the autostart entry, --force-run asks it to start the new version;
+  // that start goes through the shell and does not always happen, so the script starts nimbar itself when it is not running.
+  const q = s => `'${s.replace(/'/g, "''")}'`;
+  const ps = `Wait-Process -Name nimbar,nimbar-helper -Timeout 30 -ErrorAction SilentlyContinue; `
+    + `(Start-Process -FilePath ${q(file)} -ArgumentList '/S','--updated','--force-run' -PassThru).WaitForExit(); Start-Sleep -Seconds 3; `
+    + `if (-not (Get-Process nimbar -ErrorAction SilentlyContinue)) { Start-Process -FilePath ${q(process.execPath)} }`;
   spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
   setTimeout(() => app.quit(), 300);
   return { ok: true };
