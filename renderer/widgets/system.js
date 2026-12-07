@@ -55,11 +55,14 @@ def({ id: 'tray', cat: 'System', name: 'Zasobnik', desc: 'Ikony zasobnika (przyp
     trayLoad = null;
     if (!trayCache || (open && JSON.stringify(items) !== JSON.stringify(trayCache))) trayShow(ctx.el, items);
     trayCache = items;
+    inst.forEach(it => { if (it.d.id === 'tray-icon') update(it); });
     if (!trayWatch) m._keep = false;
   },
   tile: () => icon('tray') });
 let trayCache = null, trayLoad = null, trayWatch = null;
 function trayShow(el, items) {
+  const docked = trayDocked();
+  items = items.filter(it => !docked.has(trayKey(it.name))); // icons on the dock leave the panel, as on Windows
   const m = $('#menu'), r = el.getBoundingClientRect(), top = S.settings.edge === 'top';
   showMenu(0, top ? r.bottom + 10 : r.top - 10, items.length
     ? items.map((it, i) => [`<img src="${it.icon || ''}" alt="${esc(it.name)}" title="${esc(it.name)}">`, () => trayClick(i, false)])
@@ -95,6 +98,64 @@ api.on('tick', d => {
 document.addEventListener('contextmenu', e => {
   const b = e.target.closest?.('#menu.tray [data-mi]');
   if (b) trayClick(+b.dataset.mi, true);
+});
+
+// ---------- tray icons dragged onto the dock (like pinning them on the Windows taskbar) ----------
+// an icon is found again by its app name: the rest of the tooltip is live status ("EarTrumpet: 40% - Głośniki")
+const trayKey = n => { n = (n || '').trim(); const k = [n.indexOf(':'), n.indexOf('('), n.indexOf(' - ')].filter(i => i > 0); return (k.length ? n.slice(0, Math.min(...k)) : n).trim(); };
+const trayDocked = () => new Set(S.widgets.filter(w => w.id === 'tray-icon').map(w => trayKey(S.cfg[w.uid]?.name)));
+def({ id: 'tray-icon', cat: 'System', name: 'Ikona zasobnika', desc: 'Ikona z zasobnika przeciągnięta na dok.', w: 1, every: 60000, hidden: true,
+  // pinned icons are read from the hidden taskbar without opening anything; the others only when the tray panel opens
+  data: async ctx => {
+    const list = ctx.cfg.bar ? await api.helper('trayBar').catch(() => []) : trayCache || [];
+    const it = list.find(x => trayKey(x.name) === trayKey(ctx.cfg.name));
+    return { name: it?.name || ctx.cfg.name, icon: it?.icon || ctx.cfg.icon };
+  },
+  tile: d => `<img src="${d.icon || ''}" alt="">`,
+  rendered: ctx => {
+    ctx.el.title = ctx.data?.name || ctx.cfg.name;
+    const im = ctx.el.querySelector('img');
+    im?.decode().then(() => { im.style.width = im.naturalWidth / devicePixelRatio + 'px'; }).catch(() => {}); // 1:1 physical pixels
+  },
+  click: ctx => api.helper('trayClick', { i: -1, name: ctx.data?.name || ctx.cfg.name, right: false, bar: !!ctx.cfg.bar }).catch(() => {}),
+  menu: ctx => { api.helper('trayClick', { i: -1, name: ctx.data?.name || ctx.cfg.name, right: true, bar: !!ctx.cfg.bar }).catch(() => {}); return null; },
+});
+let trayDrag = null;
+document.addEventListener('pointerdown', e => {
+  const b = e.button === 0 && e.target.closest?.('#menu.tray [data-mi]');
+  const it = b && $('#menu')._tray?.[+b.dataset.mi];
+  trayDrag = it ? { b, it, x: e.clientX, y: e.clientY, ghost: null } : null;
+});
+document.addEventListener('pointermove', e => {
+  const d = trayDrag;
+  if (!d) return;
+  if (!d.ghost) {
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < 6) return;
+    d.ghost = d.b.querySelector('img').cloneNode();
+    d.ghost.className = 'tray-ghost';
+    document.body.append(d.ghost);
+    d.b.setPointerCapture(e.pointerId); // keeps the moves coming (and the window clickable) over the dock
+  }
+  d.ghost.style.translate = `${e.clientX}px ${e.clientY}px`;
+});
+document.addEventListener('pointerup', e => {
+  const d = trayDrag;
+  trayDrag = null;
+  if (!d?.ghost) return;
+  d.ghost.remove();
+  const eat = ev => ev.stopPropagation(); // the click that ends a drag must not open the app
+  document.addEventListener('click', eat, true);
+  setTimeout(() => document.removeEventListener('click', eat, true));
+  const r = $('#dock').getBoundingClientRect();
+  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top - 20 || e.clientY > r.bottom + 20) return;
+  if (trayDocked().has(trayKey(d.it.name))) return hideMenu();
+  const next = [...dock().children].find(el => { const b = el.getBoundingClientRect(); return e.clientX < b.left + b.width / 2; });
+  const at = next ? S.widgets.findIndex(w => w.uid === next.dataset.uid) : -1;
+  const uid = `tray-icon-${Math.random().toString(36).slice(2, 8)}`;
+  S.cfg[uid] = { name: d.it.name, icon: d.it.icon, bar: !!d.it.bar };
+  S.widgets.splice(at < 0 ? S.widgets.length : at, 0, { id: 'tray-icon', uid });
+  persist('cfg'); persist('widgets'); rebuildDock();
+  hideMenu();
 });
 def({ id: 'language', cat: 'System', name: 'Język', desc: 'Bieżący układ klawiatury; kliknij, by przełączyć.', w: 1, every: 2000,
   data: () => api.helper('layout'), click: async ctx => { await keys('win+space'); setTimeout(ctx.refresh, 600); },

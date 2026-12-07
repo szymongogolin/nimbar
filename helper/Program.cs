@@ -125,6 +125,7 @@ static class Helper
             case "wallpaper": return SystemParametersInfo(0x14, 0, a["path"]!.ToString(), 3);
             case "dnd": return Dnd(a["on"]?.GetValue<bool>());
             case "trayItems": return await TrayItems();
+            case "trayBar": return await BarItems();
             case "trayClick": return a["bar"]?.GetValue<bool>() == true
                     ? await BarClick(a["i"]!.GetValue<int>(), a["name"]!.ToString(), a["right"]?.GetValue<bool>() ?? false)
                     : await TrayClick(a["i"]!.GetValue<int>(), a["name"]!.ToString(), a["right"]?.GetValue<bool>() ?? false);
@@ -172,13 +173,7 @@ static class Helper
     static async Task<object> TrayItems()
     {
         // pinned icons first (they sit next to the clock on the Windows taskbar), then the hidden ones
-        var items = AnyPromoted() ? await WithBar(async t =>
-        {
-            var b = await TrayButtons(t, 30);
-            if (b.Count == 0) return new List<object>();
-            await Task.Delay(60); // icons are drawn a frame after the buttons exist
-            return Snap(t, b, true);
-        }) ?? new() : new List<object>();
+        var items = await BarItems();
         var h = await OpenOverflow();
         if (h == IntPtr.Zero) return items;
         var btns = await TrayButtons(h);
@@ -194,6 +189,23 @@ static class Helper
     // instead (NotifyIconSettings IsPromoted) does not work: Explorer reads that only when it starts.
     static volatile bool BarPeek;
     static readonly SemaphoreSlim BarLock = new(1, 1);
+    // just the pinned icons: no keys sent, so the dock can refresh tray icons it shows itself (a battery level) every so often
+    static async Task<List<object>> BarItems() => AnyPromoted() ? await WithBar(async t =>
+    {
+        var b = await TrayButtons(t, 30);
+        if (b.Count == 0) return new List<object>();
+        await Task.Delay(60); // icons are drawn a frame after the buttons exist
+        return Snap(t, b, true);
+    }) ?? new() : new List<object>();
+    // Icon names carry live state ("EarTrumpet: 40% - Speakers"), so a saved name is matched by index and exact name
+    // first, then by its stable part before the first ':' or " - ".
+    static string NameKey(string n) { n = n.Trim(); int i = n.IndexOfAny(new[] { ':', '(' }), j = n.IndexOf(" - "); int k = i < 0 ? j : j < 0 ? i : Math.Min(i, j); return (k > 0 ? n[..k] : n).Trim(); }
+    static AutomationElement FindIcon(List<AutomationElement> btns, int i, string name)
+    {
+        if (i >= 0 && i < btns.Count && btns[i].Current.Name.Trim() == name) return btns[i];
+        var key = NameKey(name);
+        return btns.FirstOrDefault(e => e.Current.Name.Trim() == name) ?? btns.FirstOrDefault(e => NameKey(e.Current.Name) == key);
+    }
     static bool AnyPromoted()
     {
         using var k = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings");
@@ -224,7 +236,7 @@ static class Helper
     static Task<bool> BarClick(int i, string name, bool right) => WithBar(async t =>
     {
         var btns = await TrayButtons(t, 30);
-        var b = i < btns.Count && btns[i].Current.Name.Trim() == name ? btns[i] : btns.FirstOrDefault(e => e.Current.Name.Trim() == name);
+        var b = FindIcon(btns, i, name);
         if (b == null) return false;
         var r = b.Current.BoundingRectangle;
         SetWindowLongPtr(t, -20, new IntPtr(GetWindowLongPtr(t, -20).ToInt64() & ~0x20L)); SetLayeredWindowAttributes(t, 0, 1, 2); // hit-testable, still invisible
@@ -290,7 +302,7 @@ static class Helper
         var h = await OpenOverflow();
         if (h == IntPtr.Zero) return false;
         var btns = await TrayButtons(h);
-        var b = i < btns.Count && btns[i].Current.Name.Trim() == name ? btns[i] : btns.FirstOrDefault(e => e.Current.Name.Trim() == name);
+        var b = FindIcon(btns, i, name);
         if (b == null) { CloseOverflow(h); return false; }
         GetCursorPos(out var c);
         GetWindowRect(h, out var wr);
