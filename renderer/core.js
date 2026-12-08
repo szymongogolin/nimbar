@@ -156,10 +156,14 @@ function renderTile(it) {
   it.d.rendered?.(it.ctx);
 }
 
+// docks on the other monitors show only the apps strip and the clock; every other widget stays on the primary one
+const SIDE_WIDGETS = new Set(['apps', 'clock', 'clock-weather', 'segment-clock', 'today', 'flip-clock']);
+const shownWidgets = () => IS_PRIMARY ? S.widgets : S.widgets.filter(w => SIDE_WIDGETS.has(w.id));
 function rebuildDock() {
-  const keep = new Set(S.widgets.map(w => w.uid));
+  const shown = shownWidgets();
+  const keep = new Set(shown.map(w => w.uid));
   for (const uid of [...inst.keys()]) if (!keep.has(uid)) removeInstance(uid);
-  for (const w of S.widgets) {
+  for (const w of shown) {
     const it = inst.get(w.uid) || addInstance(w);
     if (it) dock().appendChild(it.el); // appendChild moves existing nodes into the new order
   }
@@ -488,6 +492,7 @@ function wire() {
   });
   dock().addEventListener('drop', e => {
     e.preventDefault();
+    if (!IS_PRIMARY) return rebuildDock(); // hidden widgets are missing here: sorting would push them all to the front
     const order = [...dock().children].map(el => el.dataset.uid);
     S.widgets.sort((a, b) => order.indexOf(a.uid) - order.indexOf(b.uid));
     persist('widgets');
