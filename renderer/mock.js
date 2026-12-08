@@ -11,8 +11,9 @@
     procs: { cpu: [{ name: 'chrome', pct: 12.1 }, { name: 'Code', pct: 6.4 }, { name: 'explorer', pct: 1.2 }], ram: [{ name: 'chrome', bytes: 2.1e9 }, { name: 'Code', bytes: 9e8 }, { name: 'Teams', bytes: 6e8 }] },
     temp: 58, net: { down: 1.2e6, up: 2.4e5 }, layout: { code: 'PL' }, brightness: 70, theme: { light: false }, dnd: { on: false },
     volume: { name: 'Głośniki', level: .45, mute: false }, saver: { on: false },
-    audio: { device: 'a', name: 'Głośniki', level: .45, mute: false, devices: [{ id: 'a', name: 'Głośniki (Realtek)' }, { id: 'b', name: 'Słuchawki (USB)' }],
-      apps: [{ key: 'C:\\spotify.exe', name: 'Spotify', path: 'C:\\spotify.exe', level: .8, mute: false }, { key: 'C:\\chrome.exe', name: 'Google Chrome', path: 'C:\\chrome.exe', level: 1, mute: true }, { key: 'system', name: 'Dźwięki systemowe', level: .5, mute: false }] },
+    audio: { device: 'a', name: 'Głośniki (Realtek)', level: .45, mute: false, devices: [
+      { id: 'a', name: 'Głośniki (Realtek)', level: .45, mute: false, apps: [{ key: 'C:\\spotify.exe', name: 'Spotify', path: 'C:\\spotify.exe', level: .8, mute: false }, { key: 'system', name: 'Dźwięki systemowe', level: .5, mute: false }] },
+      { id: 'b', name: 'Słuchawki (USB)', level: .3, mute: false, apps: [{ key: 'C:\\firefox.exe', name: 'Firefox', path: 'C:\\firefox.exe', level: 1, mute: true }] }] },
     mic: { name: 'Mikrofon', level: 1, mute: false },
     radios: [{ kind: 'WiFi', name: 'Wi-Fi', on: true }, { kind: 'Bluetooth', name: 'Bluetooth', on: false }], link: 'ethernet',
     trayItems: [{ name: 'EarTrumpet: 40% - Głośniki', icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='8' fill='%2338f'/%3E%3C/svg%3E", bar: true }, { name: 'Mysz: 80%', icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='8' fill='%2338f'/%3E%3C/svg%3E", bar: false }], trayBar: [{ name: 'EarTrumpet: 41% - Głośniki', icon: "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Ccircle cx='10' cy='10' r='8' fill='%2338f'/%3E%3C/svg%3E", bar: true }],

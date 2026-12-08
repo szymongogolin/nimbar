@@ -17,6 +17,11 @@ input[type=range] { padding: 0; margin: 6px 0; border: 0; background: none; acce
 .mix small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mix > b { width: 26px; text-align: right; font-variant-numeric: tabular-nums; }
 .mix button.ic { opacity: 1; display: grid; place-items: center; }
+/* the output's master volume is a card; its apps hang below it on an indented line */
+.mix[data-key=""] { background: var(--tile-hi); border-radius: 10px; padding: 4px 8px; margin-top: 12px; }
+.mix[data-key=""]:first-child { margin-top: 0; }
+.mix[data-key=""] small { color: var(--fg); }
+.mix:not([data-key=""]) { margin: -4px 0 -4px 16px; padding: 4px 0 4px 10px; border-left: 2px solid var(--line); } /* -4px cancels .pbody's gap: one unbroken line */
 textarea { resize: vertical; min-height: 90px; }
 a { color: var(--accent); }
 small, .muted { color: var(--muted); }

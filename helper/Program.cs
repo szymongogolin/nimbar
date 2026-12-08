@@ -931,8 +931,9 @@ static class Helper
         return new { name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute };
     }
 
-    // EarTrumpet-style mixer: output devices, the default one's master volume and one row per app (its sessions grouped by exe).
-    // Args: device (id) makes it the default output; app (key) with level/mute sets that app's sessions.
+    // EarTrumpet-style mixer: every active output with its master volume and one row per app playing on it (sessions grouped by exe).
+    // Args: device (id) makes it the default output; dev (id) picks the output for level/mute; with app (key) they set that
+    // app's sessions on it instead, and to (id) moves the app to that output.
     static object Audio(JsonObject a)
     {
         using var en = new MMDeviceEnumerator();
@@ -941,43 +942,125 @@ static class Helper
             var pc = (IPolicyConfig)new PolicyConfigClient();
             for (int role = 0; role < 3; role++) pc.SetDefaultEndpoint(a["device"]!.ToString(), role); // console, multimedia, communications
         }
-        using var d = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        var mgr = d.AudioSessionManager;
-        mgr.RefreshSessions();
-        var groups = new Dictionary<string, (string name, string path, List<AudioSessionControl> ss)>();
-        var all = mgr.Sessions;
-        for (int i = 0; i < all.Count; i++)
+        string def, dev = a["dev"]?.ToString(), app = a["app"]?.ToString();
+        using (var dd = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia)) def = dd.ID;
+        var devs = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
+        var ids = devs.ToDictionary(d => d.ID, d => d.ID, StringComparer.OrdinalIgnoreCase);
+        // Every session on every output. A session plays where it is; an idle one is filed under the output its app was moved
+        // to (EarTrumpet does the same), else Windows leaves it behind on the old output and the app seems not to have moved.
+        var all = new List<(string dev, string key, string name, string path, uint pid, bool active, AudioSessionControl s)>();
+        foreach (var d in devs)
         {
-            var s = all[i];
-            if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired) continue;
-            string key, name, path = null;
-            if (s.IsSystemSoundsSession) { key = "system"; name = "Dźwięki systemowe"; }
-            else
+            var mgr = d.AudioSessionManager;
+            mgr.RefreshSessions();
+            var ss = mgr.Sessions;
+            for (int i = 0; i < ss.Count; i++)
             {
-                var pid = (int)s.GetProcessID;
-                path = ExePath(pid);
-                key = path ?? "pid:" + pid;
-                string desc = null;
-                if (path != null) desc = ExeDescs.GetOrAdd(path, p => { try { return FileVersionInfo.GetVersionInfo(p).FileDescription; } catch { return null; } });
-                name = !string.IsNullOrWhiteSpace(desc) ? desc : path != null ? Path.GetFileNameWithoutExtension(path) : !string.IsNullOrEmpty(s.DisplayName) && !s.DisplayName.StartsWith("@") ? s.DisplayName : "Aplikacja " + pid;
+                var s = ss[i];
+                if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired) continue;
+                var active = s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive;
+                string key, name, path = null, shown = d.ID;
+                uint pid = 0;
+                if (s.IsSystemSoundsSession) { key = "system"; name = "Dźwięki systemowe"; }
+                else
+                {
+                    pid = s.GetProcessID;
+                    path = ExePath((int)pid);
+                    key = path ?? "pid:" + pid;
+                    string desc = null;
+                    if (path != null) desc = ExeDescs.GetOrAdd(path, p => { try { return FileVersionInfo.GetVersionInfo(p).FileDescription; } catch { return null; } });
+                    name = !string.IsNullOrWhiteSpace(desc) ? desc : path != null ? Path.GetFileNameWithoutExtension(path) : !string.IsNullOrEmpty(s.DisplayName) && !s.DisplayName.StartsWith("@") ? s.DisplayName : "Aplikacja " + pid;
+                    if (!active && pid != 0 && PersistedOutput(pid) is string po && ids.TryGetValue(po, out var known)) shown = known;
+                }
+                all.Add((shown, key, name, path, pid, active, s));
             }
-            if (!groups.TryGetValue(key, out var g)) groups[key] = g = (name, path, new List<AudioSessionControl>());
-            g.ss.Add(s);
         }
-        if (a["app"] != null && groups.TryGetValue(a["app"]!.ToString(), out var t))
-            foreach (var s in t.ss)
-            {
-                if (a["level"] != null) s.SimpleAudioVolume.Volume = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
-                if (a["mute"] != null) s.SimpleAudioVolume.Mute = a["mute"]!.GetValue<bool>();
-            }
-        var v = d.AudioEndpointVolume;
-        return new
+        int failed = 0;
+        if (dev != null && app == null && devs.FirstOrDefault(x => x.ID == dev) is MMDevice md)
         {
-            device = d.ID, name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
-            devices = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).Select(x => new { id = x.ID, name = DevName(x) }).ToArray(),
-            apps = groups.Select(kv => new { key = kv.Key, kv.Value.name, kv.Value.path, level = Math.Round(kv.Value.ss[0].SimpleAudioVolume.Volume, 2), mute = kv.Value.ss[0].SimpleAudioVolume.Mute })
-                .OrderBy(x => x.key == "system").ThenBy(x => x.name).ToArray()
-        };
+            if (a["level"] != null) md.AudioEndpointVolume.MasterVolumeLevelScalar = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
+            if (a["mute"] != null) md.AudioEndpointVolume.Mute = a["mute"]!.GetValue<bool>();
+        }
+        else if (dev != null)
+        {
+            foreach (var x in all.Where(x => x.dev == dev && x.key == app))
+            {
+                if (a["level"] != null) x.s.SimpleAudioVolume.Volume = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
+                if (a["mute"] != null) x.s.SimpleAudioVolume.Mute = a["mute"]!.GetValue<bool>();
+            }
+            // every process of the app on every output: multi-process apps (Discord, Firefox) keep idle sessions elsewhere
+            var to = a["to"]?.ToString();
+            if (to != null) failed = MoveApp(all.Where(x => x.key == app && x.pid != 0).Select(x => x.pid).Distinct(), to == def ? null : to);
+        }
+        // an app that plays somewhere is shown only where it plays, not also beside its idle leftovers
+        var playing = all.Where(x => x.active).Select(x => x.key).ToHashSet();
+        var devices = devs.Select(d =>
+        {
+            var v = d.AudioEndpointVolume;
+            var r = new
+            {
+                id = d.ID, name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
+                apps = all.Where(x => x.dev == d.ID).GroupBy(x => x.key).Where(g => g.Any(x => x.active) || !playing.Contains(g.Key))
+                    .Select(g => { var x = g.First(); return new { key = g.Key, x.name, x.path, level = Math.Round(x.s.SimpleAudioVolume.Volume, 2), mute = x.s.SimpleAudioVolume.Mute }; })
+                    .OrderBy(x => x.key == "system").ThenBy(x => x.name).ToArray()
+            };
+            d.Dispose();
+            return r;
+        }).OrderByDescending(x => x.id == def).ToArray();
+        var main = devices.FirstOrDefault(x => x.id == def);
+        return new { device = def, name = main?.name, level = main?.level ?? 0, mute = main?.mute ?? false, devices, failed };
+    }
+
+    // Per-app output (Settings > Sound > Volume mixer). Undocumented WinRT factory, the one EarTrumpet uses; this vtable is
+    // Windows 10 21H2+ (IID ab3d4648…): IInspectable (6 slots), 19 methods, then Set (25) and GetPersistedDefaultAudioEndpoint (26).
+    // A null device id hands the app back to the default output. The factory lives for the helper's lifetime.
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int SetPersistedFn(IntPtr self, uint pid, int flow, int role, IntPtr dev);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetPersistedFn(IntPtr self, uint pid, int flow, int role, out IntPtr dev);
+    [DllImport("combase.dll", CharSet = CharSet.Unicode)] static extern int WindowsCreateString(string s, int len, out IntPtr h);
+    [DllImport("combase.dll")] static extern int WindowsDeleteString(IntPtr h);
+    [DllImport("combase.dll")] static extern IntPtr WindowsGetStringRawBuffer(IntPtr h, out int len);
+    [DllImport("combase.dll")] static extern int RoGetActivationFactory(IntPtr cls, ref Guid iid, out IntPtr factory);
+    const string MmdevPrefix = @"\\?\SWD#MMDEVAPI#", RenderSuffix = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+    static readonly Lazy<(IntPtr f, SetPersistedFn set, GetPersistedFn get)> AudioPolicy = new(() =>
+    {
+        const string cn = "Windows.Media.Internal.AudioPolicyConfig";
+        var iid = new Guid("ab3d4648-e242-459f-b02f-541c70306324");
+        WindowsCreateString(cn, cn.Length, out var hc);
+        try
+        {
+            Marshal.ThrowExceptionForHR(RoGetActivationFactory(hc, ref iid, out var f));
+            var vt = Marshal.ReadIntPtr(f);
+            return (f, Marshal.GetDelegateForFunctionPointer<SetPersistedFn>(Marshal.ReadIntPtr(vt, 25 * IntPtr.Size)),
+                Marshal.GetDelegateForFunctionPointer<GetPersistedFn>(Marshal.ReadIntPtr(vt, 26 * IntPtr.Size)));
+        }
+        finally { WindowsDeleteString(hc); }
+    });
+    // Returns how many processes Windows refused; the rest still move.
+    static int MoveApp(IEnumerable<uint> pids, string to)
+    {
+        var (f, set, _) = AudioPolicy.Value;
+        var hd = IntPtr.Zero;
+        if (to != null) { var s = MmdevPrefix + to + RenderSuffix; WindowsCreateString(s, s.Length, out hd); }
+        try { return pids.Count(pid => set(f, pid, 0, 1, hd) < 0 | set(f, pid, 0, 0, hd) < 0); } // render; multimedia, console
+        finally { WindowsDeleteString(hd); }
+    }
+    // The output an app was moved to, as an MMDevice id; null when it follows the default output.
+    static string PersistedOutput(uint pid)
+    {
+        try
+        {
+            var (f, _, get) = AudioPolicy.Value;
+            if (get(f, pid, 0, 1, out var h) < 0 || h == IntPtr.Zero) return null; // role: eMultimedia|eConsole, as EarTrumpet
+            try
+            {
+                var s = Marshal.PtrToStringUni(WindowsGetStringRawBuffer(h, out var n), n);
+                if (s.StartsWith(MmdevPrefix, StringComparison.OrdinalIgnoreCase)) s = s[MmdevPrefix.Length..];
+                if (s.EndsWith(RenderSuffix, StringComparison.OrdinalIgnoreCase)) s = s[..^RenderSuffix.Length];
+                return s;
+            }
+            finally { WindowsDeleteString(h); }
+        }
+        catch { return null; }
     }
 
     // Undocumented but stable since Vista: the only way to change the default audio device (what EarTrumpet and the Sound panel use).

@@ -30,30 +30,42 @@ npDef('now-playing-bar', 'Teraz gra – pasek', 'Utwór z paskiem postępu i prz
   d => d.title ? `<span class="stack" style="flex:1">${esc(d.title)} <small>${esc(d.artist)}</small>${ui.bar(progressPct(d))}</span><span class="ctrl"><button data-act="next">${icon('next', 14)}</button></span>` : nothing);
 
 const vol = flow => (args = {}) => api.helper(flow, args);
-// a mixer like EarTrumpet: output device, master volume, then one slider per app playing sound
-const mixRow = (ic, label, v, mute, key) => `<div class="mix"><button class="ic" data-act="mute" data-key="${esc(key)}" title="${mute ? 'Włącz dźwięk' : 'Wycisz'}">${ic}</button>
-  <span class="grow"><small>${label}</small><input type="range" min="0" max="100" value="${Math.round((v || 0) * 100)}" data-change="level" data-live data-key="${esc(key)}" style="opacity:${mute ? .4 : 1}"></span><b>${Math.round((v || 0) * 100)}</b></div>`;
-def({ id: 'audio-output', cat: 'Media i dźwięk', name: 'Wyjście audio', desc: 'Mikser jak EarTrumpet: wyjście dźwięku, głośność ogólna i suwak dla każdej aplikacji.', w: 1.15, every: 4000,
+// a mixer like EarTrumpet: every output with its master volume, then one slider per app playing on it
+const mixRow = (ic, label, v, mute, key, dev) => `<div class="mix" data-dev="${esc(dev)}" data-key="${esc(key)}"><button class="ic" data-act="mute" title="${mute ? 'Włącz dźwięk' : 'Wycisz'}">${ic}</button>
+  <span class="grow"><small>${label}</small><input type="range" min="0" max="100" value="${Math.round((v || 0) * 100)}" data-change="level" data-live style="opacity:${mute ? .4 : 1}"></span><b>${Math.round((v || 0) * 100)}</b></div>`;
+const mixArgs = el => { const r = el.closest('.mix').dataset; return { dev: r.dev, app: r.key || undefined }; };
+def({ id: 'audio-output', cat: 'Media i dźwięk', name: 'Wyjście audio', desc: 'Mikser jak EarTrumpet: wszystkie wyjścia naraz, głośność każdego i suwak dla każdej aplikacji. Prawy klik na aplikacji przenosi ją na inne wyjście.', w: 1.15, every: 4000,
   data: () => api.helper('audio'),
   tile: d => `${icon(d.mute ? 'volx' : 'vol', 18)}<b>${d.mute ? '–' : Math.round((d.level || 0) * 100)}</b>`,
-  card: (d, ctx) => `${(d.devices || []).length ? `<select data-change="device">${d.devices.map(x => `<option value="${esc(x.id)}" ${x.id === d.device ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>` : ''}
-    ${mixRow(icon(d.mute ? 'volx' : 'vol', 18), esc(d.name || ''), d.level, d.mute, '')}
-    ${(d.apps || []).map(a => { const ic = a.path && iconOf(a.path, ctx); return mixRow(ic ? `<img src="${ic}" alt="" width="18" height="18">` : icon(a.mute ? 'volx' : 'vol', 18), esc(a.name), a.level, a.mute, a.key); }).join('')}`,
+  card: (d, ctx) => (d.devices || []).map(o => mixRow(icon(o.mute ? 'volx' : 'vol', 18), `<b>${esc(o.name)}</b>${o.id === d.device ? ' · domyślne' : ''}`, o.level, o.mute, '', o.id) +
+    o.apps.map(a => { const ic = a.path && iconOf(a.path, ctx); return mixRow(ic ? `<img src="${ic}" alt="" width="18" height="18">` : icon(a.mute ? 'volx' : 'vol', 18), esc(a.name), a.level, a.mute, a.key, o.id); }).join('')).join(''),
   act: {
     // live while dragging; the number beside the slider follows without waiting for the helper
     level: async (ctx, el, e) => {
       el.closest('.mix').querySelector('b').textContent = el.value;
-      const k = el.dataset.key;
-      await api.helper(...(k ? ['audio', { app: k, level: el.value / 100, mute: false }] : ['volume', { level: el.value / 100, mute: false }]));
+      await api.helper('audio', { ...mixArgs(el), level: el.value / 100, mute: false });
       if (e.type === 'change') { el.blur(); ctx.refresh(); } // a focused input keeps the panel from re-rendering
     },
     mute: async (ctx, el) => {
-      const k = el.dataset.key, a = k ? ctx.data.apps?.find(x => x.key === k) : ctx.data;
-      await api.helper(...(k ? ['audio', { app: k, mute: !a?.mute }] : ['volume', { mute: !ctx.data.mute }]));
+      const m = mixArgs(el), o = ctx.data.devices?.find(x => x.id === m.dev), a = m.app ? o?.apps.find(x => x.key === m.app) : o;
+      await api.helper('audio', { ...m, mute: !a?.mute });
       ctx.refresh();
     },
-    device: async (ctx, el) => { el.blur(); await api.helper('audio', { device: el.value }); ctx.refresh(); },
   } });
+// right-click on a mixer row: an app moves to another output, an output becomes the default one
+document.addEventListener('contextmenu', e => {
+  const row = e.target.closest?.('#panel .mix'), it = row && inst.get(panelKey);
+  if (it?.d.id !== 'audio-output' || !it.ctx.data?.devices) return;
+  const { dev, key } = row.dataset, d = it.ctx.data, done = () => setTimeout(it.ctx.refresh, 400);
+  const items = !key ? (dev === d.device ? [] : [['Ustaw jako domyślne', async () => { await api.helper('audio', { device: dev }); done(); }]])
+    : key === 'system' ? [] // system sounds always follow the default output
+    : d.devices.filter(o => o.id !== dev).map(o => [`Przenieś na: ${esc(o.name)}`, async () => {
+      const r = await api.helper('audio', { dev, app: key, to: o.id }).catch(e => ({ failed: e.message || 'błąd' }));
+      if (r?.failed) notify({ key: 'audio-move', every: 1, title: 'Nie wszystko udało się przenieść', sub: typeof r.failed === 'number' ? `Windows odrzucił procesy: ${r.failed}` : r.failed });
+      done();
+    }]);
+  if (items.length) showMenu(e.clientX, e.clientY, items);
+});
 
 def({ id: 'microphone', cat: 'Media i dźwięk', name: 'Mikrofon', desc: 'Dwa przyciski rozmowy dla wszystkich aplikacji naraz: wycisz mikrofon i wycisz dźwięk.', w: 2, every: 3000,
   data: async () => ({ mic: await vol('mic')(), out: await vol('volume')() }),
