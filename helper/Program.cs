@@ -102,10 +102,11 @@ static class Helper
             case "activate": return Activate(new IntPtr(long.Parse(a["hwnd"]!.ToString())), a["toggle"]?.GetValue<bool>() ?? false);
             case "closeWindow": PostMessage(new IntPtr(long.Parse(a["hwnd"]!.ToString())), 0x0010, IntPtr.Zero, IntPtr.Zero); return true;
             case "procs": return await TopProcs();
+            case "trimProcs": return TrimProcs(a["pids"]!.AsArray());
             case "temp": return Temperature();
             case "net": return NetRate();
             case "link": return Link();
-            case "media": return await Media();
+            case "media": return await Media(a?["have"]?.ToString());
             case "mediaCmd": return await MediaCmd(a["action"]!.ToString());
             case "volume": return Volume(DataFlow.Render, a);
             case "mic": return Volume(DataFlow.Capture, a);
@@ -841,14 +842,14 @@ static class Helper
 
     // ---------- media ----------
     static GlobalSystemMediaTransportControlsSessionManager mgr;
-    static string thumbKey; static string thumbB64;
+    static string[] thumb; // { title|artist, base64 cover }
     static async Task<GlobalSystemMediaTransportControlsSession> Session()
     {
         mgr ??= await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
         return mgr.GetCurrentSession();
     }
 
-    static async Task<object> Media()
+    static async Task<object> Media(string have)
     {
         var s = await Session();
         if (s == null) return null;
@@ -859,21 +860,25 @@ static class Helper
         var pos = tl.Position.TotalSeconds;
         if (playing) pos += (DateTimeOffset.Now - tl.LastUpdatedTime).TotalSeconds;
         var key = p.Title + "|" + p.Artist;
-        if (key != thumbKey)
+        var t = thumb;
+        if (t?[0] != key)
         {
-            thumbKey = key; thumbB64 = null;
+            string b64 = null;
             try
             {
                 if (p.Thumbnail != null)
                 {
                     using var st = (await p.Thumbnail.OpenReadAsync()).AsStreamForRead();
                     using var ms = new MemoryStream(); await st.CopyToAsync(ms);
-                    thumbB64 = Convert.ToBase64String(ms.ToArray());
+                    b64 = Convert.ToBase64String(ms.ToArray());
                 }
             }
             catch { }
+            thumb = t = new[] { key, b64 }; // one reference: a parallel request never sees a new key with the old cover
         }
-        return new { title = p.Title, artist = p.Artist, album = p.AlbumTitle, app = s.SourceAppUserModelId, playing, position = Math.Min(pos, tl.EndTime.TotalSeconds), duration = tl.EndTime.TotalSeconds, thumb = thumbB64 };
+        // the cover (often 100+ KB of base64) goes only to a caller that does not have it yet: each dock passes its own `have`
+        var kept = have == key;
+        return new { title = p.Title, artist = p.Artist, album = p.AlbumTitle, app = s.SourceAppUserModelId, playing, position = Math.Min(pos, tl.EndTime.TotalSeconds), duration = tl.EndTime.TotalSeconds, thumbKey = key, kept, thumb = kept ? null : t[1] };
     }
 
     static async Task<object> MediaCmd(string action)
@@ -1153,5 +1158,13 @@ static class Helper
     [DllImport("shell32", CharSet = CharSet.Unicode)] static extern int SHEmptyRecycleBin(IntPtr h, string root, uint flags);
     [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("psapi")] static extern bool EmptyWorkingSet(IntPtr h);
+    // nimbar's own Electron processes (pids from main): idle pages go to the standby list and fault back cheaply if needed
+    static int TrimProcs(JsonArray pids) => pids.Count(x =>
+    {
+        var h = OpenProcess(0x0100 | 0x1000, false, x!.GetValue<int>()); // PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return false;
+        try { return EmptyWorkingSet(h); } finally { CloseHandle(h); }
+    });
     [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int f, StringBuilder s, ref int n);
 }

@@ -94,7 +94,7 @@ function onHelperEvent(ev, data) {
     // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
     if (!w.fsHidden) { const d = displayOf(id), g = d && geometry(d), b = w.getBounds(); if (g && ['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow(id); }
   }
-  sendAll('tick', data);
+  for (const w of docks.values()) if (!w.fsHidden) w.webContents.send('tick', data); // a hidden dock needs no per-second wake-up
 }
 // A fullscreen window (game, video) hides only the dock on its own monitor. The dock fades out first and the window
 // hides after it (a hidden window keeps fullscreen video on its fast path); coming back, it shows and fades in.
@@ -190,7 +190,7 @@ function cpuLoad() {
 }
 
 // ---------- IPC ----------
-const HELPER_BLOCK = new Set(['taskbar', 'appbar', 'appbarRemove']);
+const HELPER_BLOCK = new Set(['taskbar', 'appbar', 'appbarRemove', 'trimProcs']);
 function getSecret(k) {
   const v = secrets[k];
   if (!v) return null;
@@ -300,6 +300,14 @@ v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc');
 let gcTimer; const gcSoon = () => { clearTimeout(gcTimer); gcTimer = setTimeout(gc, 2000); };
 setInterval(gc, 120e3).unref(); // like the renderer's purge: icon and IPC garbage would otherwise sit in the heap for minutes
+// The dock idles almost all the time (idea from Lucent): its Electron processes hand idle pages back to Windows 15 s after
+// start and every 5 min. Lowers the working set (Task Manager), not the private commit. Not while the cursor is on a
+// visible dock: the pages would fault straight back in mid-use.
+const trimNow = () => {
+  if (!helper || [...docks.values()].some(w => w.interactive && w.isVisible())) return;
+  hcall('trimProcs', { pids: app.getAppMetrics().map(m => m.pid) }).catch(() => {});
+};
+setInterval(trimNow, 5 * 60e3).unref();
 ipcMain.handle('ai', async (_, kind) => { try { return await aiLocal.read(kind); } finally { gcSoon(); } });
 
 // ---------- updates from GitHub releases ----------
@@ -370,7 +378,7 @@ ipcMain.handle('taskbarPins', () => {
 });
 ipcMain.handle('dock', (e, what, v) => {
   const win = BrowserWindow.fromWebContents(e.sender); // the dock on the monitor that asked
-  if (what === 'interactive') win?.setIgnoreMouseEvents(!v, { forward: true });
+  if (what === 'interactive' && win) { win.interactive = v; win.setIgnoreMouseEvents(!v, { forward: true }); }
   if (what === 'focus') win?.focus();
   if (what === 'quit') app.quit();
   return true;
@@ -385,7 +393,7 @@ const takeInstallerChoice = () => {
   const f = path.join(path.dirname(process.execPath), 'autostart-choice');
   try { const v = fs.readFileSync(f, 'utf8').trim(); fs.unlinkSync(f); store.settings = { ...store.settings, login: v === '1' }; saveStore(); } catch {}
 };
-app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindows(); });
+app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindows(); setTimeout(trimNow, 15e3); });
 app.on('second-instance', () => { for (const w of docks.values()) w.showInactive(); });
 app.on('before-quit', () => {
   quitting = true;

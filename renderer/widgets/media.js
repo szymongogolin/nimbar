@@ -1,5 +1,11 @@
 // Media & audio: one Now Playing source (Windows media session) feeds four skins.
-const media = () => src('media', 1200, () => api.helper('media'));
+// the helper sends the cover only when the track changes (`have`); between changes this dock reuses its own copy
+let mediaThumb = { key: null, b64: null };
+const media = () => src('media', 1200, async () => {
+  const r = await api.helper('media', { have: mediaThumb.key });
+  if (r && !r.kept) mediaThumb = { key: r.thumbKey, b64: r.thumb };
+  return r && { ...r, thumb: mediaThumb.b64 };
+});
 const art = (d, cls = '') => d.thumb ? `<img class="art ${cls}" src="data:image/png;base64,${d.thumb}" alt="">` : `<span class="art ${cls}" style="display:grid;place-items:center">♪</span>`;
 const mediaAct = {
   toggle: async ctx => { await api.helper('mediaCmd', { action: 'toggle' }); cache.delete('media'); setTimeout(ctx.refresh, 250); },

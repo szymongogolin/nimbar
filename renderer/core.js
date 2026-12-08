@@ -117,7 +117,7 @@ function addInstance(w) {
   if (d.id !== 'apps') it.el.title = d.name; // the apps strip shows its own window peek instead
   inst.set(w.uid, it);
   update(it);
-  if (d.every) it.timer = setInterval(() => update(it), d.every);
+  if (d.every) it.timer = setInterval(() => fsHidden || update(it), d.every); // nobody sees a dock hidden by a fullscreen app
   return it;
 }
 function removeInstance(uid) {
@@ -127,6 +127,7 @@ function removeInstance(uid) {
 
 async function update(it) {
   const d = it.d;
+  it.at = Date.now();
   try {
     if (!hasConn(d) || (!d.data && d.sample)) { it.sample = true; it.data = sampleOf(d, it.ctx); }
     else if (d.data) {
@@ -350,6 +351,7 @@ function runInsights() {
 
 // ---------- events ----------
 let interactive = false;
+let fsHidden = false; // main.js hid this dock for a fullscreen app on its monitor
 function setInteractive(v) { if (v !== interactive) { interactive = v; api.dock('interactive', v); } }
 
 function wire() {
@@ -505,7 +507,14 @@ async function boot() {
   api.on('update', pct => { if (!updState?.busy) return; updState.msg = `Pobieram… ${pct}%`; const m = $('#updMsg'); if (m) m.textContent = updState.msg; });
   api.on('store', takeStore);
   // main.js fades the dock out before it hides the window for a fullscreen video or game, and back in after (style.css .fs-out)
-  api.on('fullscreen', on => { document.documentElement.classList.toggle('fs-out', on); if (on) { hideMenu(); closePanel(); } });
+  // while hidden the widgets stop polling (no helper calls during a game); coming back they catch up at once,
+  // so a pomodoro or timer that ran out meanwhile notifies then
+  api.on('fullscreen', on => {
+    document.documentElement.classList.toggle('fs-out', on);
+    fsHidden = on;
+    // only widgets that missed a refresh: toggling a video to fullscreen must not refetch every 10-min API widget
+    if (on) { hideMenu(); closePanel(); } else inst.forEach(it => it.d.every && Date.now() - (it.at || 0) >= it.d.every && update(it));
+  });
   applySettings();
   wire();
   rebuildDock();
