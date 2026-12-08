@@ -457,17 +457,18 @@ function wire() {
     const it = w && inst.get(w.dataset.uid);
     const extra = it?.d.menu ? it.d.menu(it.ctx, e) : [];
     if (extra === null) return; // the widget handled the right-click itself
-    showMenu(e.clientX, e.clientY, [
-      ...extra, ...(extra.length ? [['-']] : []),
-      ...(it ? [[`Usuń „${esc(it.d.name)}”`, () => removeWidget(it.uid)], ['-']] : []),
-      ['Widżety…', () => globalAct('picker')],
-      ['Ustawienia', () => globalAct('settings')],
-      [S.settings.edge === 'top' ? 'Przenieś dok na dół' : 'Przenieś dok na górę', () => setSetting('edge', S.settings.edge === 'top' ? 'bottom' : 'top')],
-      ['-'],
-      ['Menedżer zadań', () => api.helper('keys', { combo: 'ctrl+shift+esc' })],
-      ['-'],
-      ['Zamknij nimbar', () => api.dock('quit')],
-    ]);
+    // sections, top to bottom: quit, the widget's own items, dock items, the app's "new window" (marked 'end'), then
+    // Task Manager and settings, so the most used ones sit next to the cursor like on the Windows taskbar
+    const sections = [
+      [['Zamknij nimbar', () => api.dock('quit')]],
+      extra.filter(x => x[2] !== 'end'),
+      [...(it ? [[`Usuń „${esc(it.d.name)}”`, () => removeWidget(it.uid)]] : []),
+        ['Widżety…', () => globalAct('picker')],
+        [S.settings.edge === 'top' ? 'Przenieś dok na dół' : 'Przenieś dok na górę', () => setSetting('edge', S.settings.edge === 'top' ? 'bottom' : 'top')]],
+      extra.filter(x => x[2] === 'end'),
+      [['Menedżer zadań', () => api.helper('keys', { combo: 'ctrl+shift+esc' })], ['Ustawienia paska', () => globalAct('settings')]],
+    ];
+    showMenu(e.clientX, e.clientY, sections.filter(s => s.length).flatMap((s, i) => i ? [['-'], ...s] : s));
     api.dock('focus');
   });
 

@@ -272,7 +272,7 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
     const wins = (ctx.data?.wins || []).filter(w => same(keyOf(w), p));
     return [
       [pinned ? 'Odepnij od doku' : 'Przypnij do doku', () => { S.pinned = pinned ? S.pinned.filter(x => x.toLowerCase() !== p.toLowerCase()) : [...S.pinned, p]; persist('pinned'); ctx.render(); }],
-      ['Nowe okno', () => api.open(p)],
+      ['Nowe okno', () => api.open(p), 'end'], // 'end': its own section near the bottom of the menu (core.js)
       ...(wins.length ? [['Zamknij okno', () => wins.forEach(w => api.helper('closeWindow', { hwnd: w.hwnd }))]] : []),
     ];
   },
