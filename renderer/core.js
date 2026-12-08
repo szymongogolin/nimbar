@@ -350,15 +350,44 @@ function runInsights() {
 }
 
 // ---------- events ----------
-let interactive = false;
 let fsHidden = false; // main.js hid this dock for a fullscreen app on its monitor
-function setInteractive(v) { if (v !== interactive) { interactive = v; api.dock('interactive', v); } }
+
+// Click-through (idea from Lucent): tell main where this dock is clickable (window-relative CSS px = DIP); main checks the
+// cursor against these rects (pollCursor in main.js). `capture` keeps the window clickable during a press or a drag.
+let hitKey = '', hitRaf = 0, hitCapture = false;
+function sendHit() {
+  hitRaf = 0;
+  if (fsHidden) return;
+  const rects = [], top = S.settings.edge === 'top';
+  const add = (el, pad = 0, grow = 0) => {
+    const r = el.getBoundingClientRect();
+    if (r.width && r.height) rects.push([r.left - pad, r.top - pad - (top ? 0 : grow), r.width + 2 * pad, r.height + 2 * pad + grow].map(Math.round));
+  };
+  const dk = $('#dock');
+  add(dk, 0, $('#items').classList.contains('magnify') ? dk.offsetHeight : 0); // magnified icons (scale up to 1.95) stick out of the dock
+  for (const el of [$('#panel'), $('#menu'), ...$('#toasts').children]) add(el, 12); // the padding bridges the gap to the dock
+  const key = JSON.stringify(rects) + hitCapture;
+  if (key !== hitKey) { hitKey = key; api.dock('hit', { rects, capture: hitCapture }); }
+}
+const queueHit = () => { hitRaf ||= requestAnimationFrame(sendHit); };
+const setCapture = v => { hitCapture = v; sendHit(); };
+function wireHit() {
+  const mo = new MutationObserver(queueHit), ro = new ResizeObserver(queueHit);
+  for (const el of [document.body, $('#items'), $('#panel'), $('#menu')]) mo.observe(el, { attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
+  mo.observe($('#toasts'), { childList: true });
+  for (const s of ['#dock', '#panel', '#menu', '#toasts']) ro.observe($(s));
+  setInterval(sendHit, 250); // catches what the observers miss: animations, transforms, the dock fading back in
+  document.addEventListener('pointerdown', () => setCapture(true), true);
+  for (const ev of ['pointerup', 'pointercancel', 'dragend']) document.addEventListener(ev, () => setCapture(false), true);
+  document.addEventListener('dragstart', () => setCapture(true), true); // a widget drag cancels the pointer at its start
+  // the cursor left the clickable part: the window stops getting mouse events, so run the mouseleave clean-up (magnify, peek)
+  api.on('hover', on => { if (!on) document.dispatchEvent(new Event('mouseleave')); });
+}
 
 function wire() {
-  document.addEventListener('mousemove', e => setInteractive(!!e.target.closest('#dock, #panel:not([hidden]), #menu:not([hidden]), .toast')));
-  document.addEventListener('mouseleave', () => { if (!dragEdge) setInteractive(false); });
+  wireHit();
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { hideMenu(); closePanel(); } });
-  api.on('blur', () => { if (!$('#menu')._keep) hideMenu(); if (!dragEdge) closePanel(); }); // _keep: the tray panel outlives the focus its helper takes
+  api.on('blur', () => { setCapture(false); if (!$('#menu')._keep) hideMenu(); if (!dragEdge) closePanel(); }); // _keep: the tray panel outlives the focus its helper takes
 
   document.addEventListener('click', async e => {
     const t = e.target;

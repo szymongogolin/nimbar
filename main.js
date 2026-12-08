@@ -8,6 +8,7 @@ const v8 = require('v8'), vm = require('vm'), crypto = require('crypto');
 const screentime = require('./lib/screentime');
 const aiLocal = require('./lib/ai-local');
 const secretsLib = require('./lib/secrets');
+const hit = require('./lib/hit');
 
 if (!app.requestSingleInstanceLock()) app.quit();
 // a small dock needs no GPU acceleration: software compositing draws it fine and the GPU process shrinks by ~100 MB
@@ -107,12 +108,30 @@ function setFullscreen(data) {
     w.fsHidden = hide;
     clearTimeout(w.fsTimer);
     if (hide) { w.webContents.send('fullscreen', true); w.fsTimer = setTimeout(() => w.hide(), FS_FADE); }
-    else { w.showInactive(); w.webContents.send('fullscreen', false); }
+    else { w.showInactive(); w.webContents.send('fullscreen', false); startPoll(); }
   }
 }
 
 // ---------- dock windows: one per monitor, the primary one first ----------
 const docks = new Map(); // display id -> BrowserWindow
+// Click-through (idea from Lucent): each renderer reports its clickable rects (core.js sendHit) and this loop checks the
+// cursor against them. Electron's setIgnoreMouseEvents forward mode would install a global WH_MOUSE_LL hook on
+// main's thread instead, so every mouse move in Windows waited for main (the mouse lagged while main read AI transcripts).
+let pollTimer = null;
+function pollCursor() {
+  pollTimer = null;
+  const pt = screen.getCursorScreenPoint();
+  let live = false, near = false;
+  for (const w of docks.values()) {
+    if (w.fsHidden || w.isDestroyed()) continue;
+    live = true;
+    const b = w.getBounds(), on = !!w.capture || hit.inside(w.hit || [], pt, b);
+    if (on !== !!w.interactive) { w.interactive = on; w.setIgnoreMouseEvents(!on); w.webContents.send('hover', on); }
+    near ||= hit.near(pt, b, 48);
+  }
+  if (live) pollTimer = setTimeout(pollCursor, near ? 33 : 100); // none while every dock is hidden for a fullscreen app
+}
+const startPoll = () => { if (!pollTimer) pollCursor(); };
 let primaryId = null;
 const sendAll = (ch, data) => { for (const w of docks.values()) w.webContents.send(ch, data); };
 const displayOf = id => screen.getAllDisplays().find(d => d.id === id);
@@ -146,7 +165,8 @@ function createWindow(d) {
   });
   docks.set(d.id, w);
   w.setAlwaysOnTop(true, 'pop-up-menu');
-  w.setIgnoreMouseEvents(true, { forward: true });
+  w.setIgnoreMouseEvents(true);
+  startPoll();
   placeWindow(d.id);
   setTimeout(() => placeWindow(d.id), 1500); // helper may start after the window; register the AppBar once it is up
   // the primary dock alone shows notifications, so they don't pop up once per monitor
@@ -378,7 +398,7 @@ ipcMain.handle('taskbarPins', () => {
 });
 ipcMain.handle('dock', (e, what, v) => {
   const win = BrowserWindow.fromWebContents(e.sender); // the dock on the monitor that asked
-  if (what === 'interactive' && win) { win.interactive = v; win.setIgnoreMouseEvents(!v, { forward: true }); }
+  if (what === 'hit' && win && Array.isArray(v?.rects)) { win.hit = v.rects; win.capture = !!v.capture; }
   if (what === 'focus') win?.focus();
   if (what === 'quit') app.quit();
   return true;

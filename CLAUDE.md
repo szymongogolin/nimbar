@@ -20,9 +20,14 @@ Ogólny opis i obsługę zawiera README.md, a listę funkcji FEATURES.md. Tutaj 
     - IPC `dock` i `pick` działają na oknie nadawcy (`BrowserWindow.fromWebContents`).
     - Pełny ekran chowa dok tylko na swoim monitorze (helper podaje `fsRect`).
     - Helper ukrywa wszystkie paski (`Shell_TrayWnd` i `Shell_SecondaryTrayWnd`) i trzyma AppBar osobno dla każdego okna.
-    - Na PC autora jest jeden monitor: układ wielomonitorowy nie był testowany na żywo.
-  - Okno jest przezroczyste, zawsze na wierzchu i **przepuszcza kliknięcia** (`setIgnoreMouseEvents` z `forward`).
-    - `forward` instaluje w Electronie globalny hak `WH_MOUSE_LL` w wątku UI procesu głównego: każdy ruch myszy w systemie przechodzi przez main. Zablokowany main (np. `readSync` transkryptów) może więc przyciąć mysz w całym Windows. Alternatywa z Lucent (prostokąty interaktywne + odpytywanie kursora) czeka na decyzję.
+    - PC autora ma teraz dwa monitory o różnej skali (Odyssey G60SF główny, EK251Q P6). Na obu na żywo sprawdzono tylko przepuszczanie kliknięć i magnify (12.2026).
+  - Okno jest przezroczyste, zawsze na wierzchu i **przepuszcza kliknięcia** (pomysł z Lucent, bez `forward`):
+    - renderer (`sendHit`/`wireHit` w `core.js`) wysyła do main prostokąty, w których da się klikać: `#dock`, widoczny `#panel` i `#menu`, toasty, plus flagę `capture` (od `pointerdown`/`dragstart` do `pointerup`/`pointercancel`/`dragend`/blur);
+    - main (`pollCursor`) co 33 ms (kursor przy oknie) albo 100 ms sprawdza `screen.getCursorScreenPoint()` i przełącza `setIgnoreMouseEvents(bool)`; gdy wszystkie doki schowane przez pełny ekran, pętla stoi. `w.interactive` czyta `trimNow`;
+    - przy wyjściu z prostokątów main wysyła `hover:false`, a renderer odpala na `document` sztuczne `mouseleave` (zwija magnify, zamyka podgląd okien). Bez tego okno przestaje dostawać zdarzenia myszy i stan hover zostaje;
+    - **nie wracaj do `forward: true`**: instaluje w main globalny hak `WH_MOUSE_LL`, więc zablokowany main (np. `readSync` transkryptów) przycinał mysz w całym Windows. Teraz zablokowany main tylko spóźnia przełączenie (dok chwilę nie reaguje albo pas nad nim chwilę łapie kliknięcia);
+    - powiększone ikony (magnify, skala do 1,95) wystają z `#dock`, dlatego przy klasie `#items.magnify` prostokąt doku rośnie o jego wysokość. Menu, panel i toasty mają margines 12 px, żeby przejście z doku nie trafiało w szczelinę;
+    - zmiana układu bez zmiany klasy/stylu/rozmiaru (animacje, `transform`) dociera przez zapasowy interwał 250 ms.
   - Wysokość okna to `dockH + PANEL_SPACE` (600 px), przyklejone do dolnej albo górnej krawędzi. **Menu i karty muszą się zmieścić w tych ~600 px** (dlatego `#menu.winx` jest zagęszczone).
   - Uruchamia helpera i rozmawia z nim przez stdin/stdout (`hcall`, timeout 12 s).
   - `ipcMain.handle('helper')` blokuje z renderera komendy `taskbar` i `appbar`.

@@ -66,7 +66,11 @@ document.addEventListener('mousemove', e => {
   mag.x = strip ? e.clientX - strip.closest('.w').getBoundingClientRect().left : null;
   if (mag.x != null || was != null) strips.forEach(magnify);
 });
-document.addEventListener('mouseleave', () => { mag.x = null; document.querySelectorAll('.apps').forEach(magnify); });
+document.addEventListener('mouseleave', () => {
+  mag.x = null; document.querySelectorAll('.apps').forEach(magnify);
+  // the cursor left the dock and its peek for the desktop (core.js wireHit): no mouseover comes to close the peek
+  if (!dragApp?.live && $('#menu').matches('.peek:not([hidden])')) { clearTimeout(peekTimer); peekTimer = setTimeout(() => { peekFor = null; hideMenu(); }, 150); }
+});
 // hover-and-hold on an open app shows its windows with live thumbnails, like the Windows taskbar
 let peekTimer, peekFor = null;
 // the strip re-renders whenever windows change, so look the button up by path instead of holding on to an element
