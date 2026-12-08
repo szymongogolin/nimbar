@@ -117,19 +117,24 @@ const docks = new Map(); // display id -> BrowserWindow
 // Click-through (idea from Lucent): each renderer reports its clickable rects (core.js sendHit) and this loop checks the
 // cursor against them. Electron's setIgnoreMouseEvents forward mode would install a global WH_MOUSE_LL hook on
 // main's thread instead, so every mouse move in Windows waited for main (the mouse lagged while main read AI transcripts).
-let pollTimer = null;
+let pollTimer = null, lastPt = null;
 function pollCursor() {
   pollTimer = null;
-  const pt = screen.getCursorScreenPoint();
-  let live = false, near = false;
+  const pt = screen.getCursorScreenPoint(), still = lastPt?.x === pt.x && lastPt?.y === pt.y;
+  lastPt = pt;
+  let live = false, every = 100;
   for (const w of docks.values()) {
     if (w.fsHidden || w.isDestroyed()) continue;
     live = true;
     const b = w.getBounds(), on = !!w.capture || hit.inside(w.hit || [], pt, b);
     if (on !== !!w.interactive) { w.interactive = on; w.setIgnoreMouseEvents(!on); w.webContents.send('hover', on); }
-    near ||= hit.near(pt, b, 48);
+    // ~60 Hz while the cursor moves near the clickable parts, so the dock reacts on the first frame; 30 Hz over the rest
+    // of the window (and for a cursor resting near the dock), so a flick to the screen edge is still caught before its click.
+    // Main's timers tick every 15.6 ms (measured: setTimeout 16 → 31 ms, 33 → 47 ms), hence 15 and 31.
+    if (!still && (on || hit.near(w.hit || [], pt, b, 160))) every = 15;
+    else if (hit.inside([[0, 0, b.width, b.height]], pt, b)) every = Math.min(every, 31);
   }
-  if (live) pollTimer = setTimeout(pollCursor, near ? 33 : 100); // none while every dock is hidden for a fullscreen app
+  if (live) pollTimer = setTimeout(pollCursor, every); // none while every dock is hidden for a fullscreen app
 }
 const startPoll = () => { if (!pollTimer) pollCursor(); };
 let primaryId = null;

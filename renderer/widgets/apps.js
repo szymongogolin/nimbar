@@ -62,19 +62,60 @@ function magnify(strip) {
       mag.dx = q.map((v, i) => v + r - c[i]);
     }
   }
-  btns.forEach((b, i) => { b.style.setProperty('--s', s[i].toFixed(3)); b.style.setProperty('--x', mag.dx[i].toFixed(1) + 'px'); });
-  const grow = Math.max(0, left ? 0 : -(mag.dx[0] - w * (s[0] - 1) / 2), mag.dx.at(-1) + w * (s.at(-1) - 1) / 2);
-  strip.closest('.w').style.margin = mag.x == null ? '' : left ? `0 ${grow.toFixed(1)}px 0 0` : `0 ${grow.toFixed(1)}px`;
+  const wd = strip.closest('.w');
+  wd._magT = { s, dx: mag.dx, w, left };
+  magApply(wd, 0); // during a drag this puts everything on target now, so the drag maths can read it
+  magAnim.add(wd);
+  if (!magLoop) { magPrev = performance.now() - MAG_EVERY; magTick(); } // the first step in this very frame
   $('#items').classList.toggle('magnify', mag.x != null);
 }
-document.addEventListener('mousemove', e => {
-  if (reduceMotion.matches || dragApp?.live) return;
-  const strip = e.target.closest?.('.apps'), was = mag.x;
+// The icons ease toward their targets in JS, ~120 steps a second. CSS transitions ran at the screen's rate instead: on a
+// 500 Hz screen the software renderer drew the dock 500 times a second while the pointer moved over it (~0.4 of a core).
+const MAG_EVERY = 8, MAG_TAU = 40; // ms; TAU 40 settles in ~140 ms like the old .14s ease-out
+const magAnim = new Set();
+let magLoop = 0, magPrev = 0;
+// move each icon (and the widget's margin) the fraction k of the way to its target; true while something still moves
+function magApply(wd, k) {
+  const t = wd._magT, c = wd._magC ||= { s: [], dx: [] };
+  if (!t) return false;
+  let moving = false;
+  wd.querySelectorAll('.apps .app').forEach((b, i) => {
+    const ts = t.s[i] ?? 1, tx = t.dx[i] ?? 0, kk = dragApp?.live ? 1 : k; // a drag keeps every icon (and the margin) on target: its maths reads them
+    let cs = c.s[i] ?? 1, cx = c.dx[i] ?? 0;
+    cs += (ts - cs) * kk; cx += (tx - cx) * kk;
+    if (Math.abs(ts - cs) < 0.003 && Math.abs(tx - cx) < 0.2) { cs = ts; cx = tx; } else moving = true;
+    c.s[i] = cs; c.dx[i] = cx;
+    b.style.setProperty('--s', cs.toFixed(3)); b.style.setProperty('--x', cx.toFixed(1) + 'px');
+  });
+  const n = wd.querySelectorAll('.apps .app').length, s0 = c.s[0] ?? 1, sn = c.s[n - 1] ?? 1;
+  const grow = Math.max(0, t.left ? 0 : -((c.dx[0] ?? 0) - t.w * (s0 - 1) / 2), (c.dx[n - 1] ?? 0) + t.w * (sn - 1) / 2);
+  wd.style.margin = grow < 0.1 ? '' : t.left ? `0 ${grow.toFixed(1)}px 0 0` : `0 ${grow.toFixed(1)}px`;
+  return moving;
+}
+function magTick() {
+  const now = performance.now(), k = 1 - Math.exp(-(now - magPrev) / MAG_TAU);
+  magPrev = now;
+  for (const wd of magAnim) if (!wd.isConnected || !magApply(wd, k)) magAnim.delete(wd);
+  magLoop = magAnim.size ? setTimeout(magTick, MAG_EVERY) : 0;
+}
+// pointer moves feed the targets at most as often as the icons step (the first move at once)
+let magEv = null, magLast = 0, magTimer = 0;
+function runMag() {
+  magTimer = 0; magLast = performance.now();
+  const e = magEv, strip = e.target.closest?.('.apps'), was = mag.x;
   const strips = strip ? [strip] : document.querySelectorAll('.apps');
   mag.x = strip ? e.clientX - strip.closest('.w').getBoundingClientRect().left : null;
   if (mag.x != null || was != null) strips.forEach(magnify);
+}
+document.addEventListener('mousemove', e => {
+  if (reduceMotion.matches || dragApp?.live) return;
+  magEv = e;
+  if (magTimer) return;
+  const wait = magLast + MAG_EVERY - performance.now();
+  if (wait > 0) magTimer = setTimeout(runMag, wait); else runMag();
 });
 document.addEventListener('mouseleave', () => {
+  clearTimeout(magTimer); magTimer = 0; // a pending pass would magnify again after the pointer left
   mag.x = null; document.querySelectorAll('.apps').forEach(magnify);
   // the cursor left the dock and its peek for the desktop (core.js wireHit): no mouseover comes to close the peek
   if (!dragApp?.live && $('#menu').matches('.peek:not([hidden])')) { clearTimeout(peekTimer); peekTimer = setTimeout(() => { peekFor = null; hideMenu(); }, 150); }
@@ -85,32 +126,42 @@ let peekTimer, peekFor = null;
 const peekBtn = path => [...document.querySelectorAll('.apps .app[data-path]')].find(x => x.dataset.path === path);
 // the peek opens at once with the last thumbnail of each window (or its icon) and swaps in fresh ones when they land
 const thumbCache = new Map();
-async function showPeek(path) {
+// what the peek of an app shows: its windows and the snap sets they belong to (one more entry that brings the layout back)
+function peekWins(path) {
   const b = peekBtn(path);
-  if (!b) return;
-  const all = inst.get(b.closest('.w')?.dataset.uid)?.data?.wins || [];
-  const wins = all.filter(w => same(keyOf(w), b.dataset.path));
-  if (!wins.length) return;
+  const all = b && inst.get(b.closest('.w')?.dataset.uid)?.data?.wins || [];
+  const wins = all.filter(w => same(keyOf(w), path)), mine = h => wins.some(w => w.hwnd === h);
+  const sets = snapSets.filter(s => s.hwnds.some(mine));
+  return { b, all, wins, sets, mine, hwnds: [...new Set([...wins.map(w => w.hwnd), ...sets.flatMap(s => s.hwnds)])] };
+}
+// the capture starts while the pointer still rests on the icon, so the peek opens with fresh thumbnails instead of icons;
+// one capture per hover: showPeek takes the one already running
+let thumbJob = null;
+function thumbsFor(path, hwnds) {
+  if (thumbJob?.path === path && Date.now() - thumbJob.t < 1500) return thumbJob.p;
+  const p = hwnds.length ? api.thumbs(hwnds).catch(() => ({})) : Promise.resolve({});
+  thumbJob = { path, t: Date.now(), p: p.then(t => { if (thumbCache.size > 60) thumbCache.clear(); for (const [h, u] of Object.entries(t)) thumbCache.set(h, u); return t; }) };
+  return thumbJob.p;
+}
+async function showPeek(path) {
+  const { b, all, wins, sets, mine, hwnds } = peekWins(path);
+  if (!b || !wins.length) return;
   peekFor = path;
-  const ic = iconOf(path) || '', th = h => thumbCache.get(String(h)), mine = h => wins.some(w => w.hwnd === h);
-  // the snap sets this app's windows belong to: one more entry that brings the whole layout back
-  const sets = snapSets.filter(s => s.hwnds.some(mine)), winOf = h => all.find(w => w.hwnd === h);
+  const job = thumbsFor(path, hwnds);
+  const ic = iconOf(path) || '', th = h => thumbCache.get(String(h)), winOf = h => all.find(w => w.hwnd === h);
   const r = b.getBoundingClientRect(), top = S.settings.edge === 'top';
   showMenu(0, top ? r.bottom + 10 : r.top - 10, [...wins.map(w => [
     `<img class="thumb${th(w.hwnd) ? '' : ' ico-only'}" data-thumb="${w.hwnd}" src="${th(w.hwnd) || ic}" alt=""><span class="peek-t">${ic ? `<img src="${ic}" alt="">` : ''}<span>${esc(w.title)}</span></span><i class="peek-x" data-close-hwnd="${w.hwnd}" title="Zamknij okno">×</i>`,
-    ev => api.helper(ev?.target.closest('[data-close-hwnd]') ? 'closeWindow' : 'activate', { hwnd: w.hwnd }),
+    ev => ev?.target.closest('[data-close-hwnd]') ? api.helper('closeWindow', { hwnd: w.hwnd }) : (showActive(w.hwnd), api.helper('activate', { hwnd: w.hwnd })),
   ]), ...sets.map(s => [
     `<span class="snapset">${s.hwnds.map(h => { const [x, y, w, hh] = s.r[h], i = iconOf(keyOf(winOf(h))) || ''; return `<img class="thumb${th(h) ? '' : ' ico-only'}" data-thumb="${h}" src="${th(h) || i}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${hh * 100}%" alt="">`; }).join('')}</span><span class="peek-t"><span>${esc(s.hwnds.map(h => appName(keyOf(winOf(h)))).join(' + '))}</span></span>`,
     async () => { for (const h of [...s.hwnds.filter(h => !mine(h)), ...s.hwnds.filter(mine)]) await api.helper('activate', { hwnd: h }); }, // this app's window ends up in front
   ])], 'peek');
   const m = $('#menu');
   m.style.left = clamp(r.left + r.width / 2 - m.offsetWidth / 2, 4, innerWidth - m.offsetWidth - 4) + 'px';
-  const thumbs = await api.thumbs([...new Set([...wins.map(w => w.hwnd), ...sets.flatMap(s => s.hwnds)])]).catch(() => ({}));
-  if (thumbCache.size > 60) thumbCache.clear(); // windows come and go; a bounded cache is enough
-  for (const [h, u] of Object.entries(thumbs)) {
-    thumbCache.set(h, u);
-    if (peekFor === path && m.matches('.peek:not([hidden])')) m.querySelectorAll(`[data-thumb="${h}"]`).forEach(img => { img.src = u; img.classList.remove('ico-only'); });
-  }
+  const thumbs = await job; // windows come and go; thumbsFor keeps the cache bounded
+  if (peekFor !== path || !m.matches('.peek:not([hidden])')) return;
+  for (const [h, u] of Object.entries(thumbs)) m.querySelectorAll(`[data-thumb="${h}"]`).forEach(img => { if (img.src !== u) img.src = u; img.classList.remove('ico-only'); });
 }
 document.addEventListener('mouseover', e => {
   clearTimeout(peekTimer);
@@ -122,11 +173,69 @@ document.addEventListener('mouseover', e => {
   if (!b) { if (open) peekTimer = setTimeout(() => { peekFor = null; hideMenu(); }, 150); return; }
   if (open && b.dataset.path === peekFor) return;
   const path = b.dataset.path;
-  peekTimer = setTimeout(() => showPeek(path), open ? 0 : 280);
+  if (open) return void (peekTimer = setTimeout(() => showPeek(path), 0));
+  // capture after a short rest (sweeping across the dock captures nothing), open at 280 ms with the thumbnails ready
+  peekTimer = setTimeout(() => {
+    const { wins, hwnds } = peekWins(path);
+    if (!wins.length) return;
+    thumbsFor(path, hwnds);
+    peekTimer = setTimeout(() => showPeek(path), 180);
+  }, 100);
 });
+// highlight the clicked window's app in the same frame, like the taskbar, instead of waiting for the helper's window list
+function showActive(hwnd) {
+  inst.forEach(it => { if (it.d.id !== 'apps' || !it.data?.wins) return; it.data.wins.forEach(w => { w.active = w.hwnd === hwnd; }); renderTile(it); });
+}
 // running apps keep the slot they got when they opened (the window list arrives in z-order, which changes on every switch)
 let order = [];
-const launching = new Set();
+// launched app → start time. The bounce/pulse is stepped in JS (~120 steps/s, like magnify) from that time, so a strip
+// rebuilt by a window push picks up mid-bounce instead of restarting, and it does not draw at the monitor's 500 Hz.
+const launching = new Map();
+let launchLoop = 0;
+// 0..1 offset from rest at time t (ms): macOS bounces with gravity (fast rise, slowing to the top, falling faster), iOS breathes
+function launchPhase(t) {
+  if (S.settings.launchAnim === 'ios') return (1 - Math.cos(2 * Math.PI * t / 1100)) / 2;
+  const u = (t % 640) / 560;
+  return u < 1 ? 4 * u * (1 - u) : 0; // a parabola, then a short rest on the dock
+}
+function launchTick() {
+  const now = performance.now(), style = S.settings.launchAnim, up = S.settings.edge === 'top' ? 1 : -1;
+  for (const b of document.querySelectorAll('.apps .app.launching')) {
+    const p = b.dataset.path, t0 = launching.get(p), el = b.firstElementChild;
+    if (t0 == null || !el) continue;
+    const f = style === 'none' || reduceMotion.matches ? 0 : launchPhase(now - t0);
+    // its window is up: stop at the next rest point, so the icon lands instead of jumping back
+    if (b.classList.contains('active') && f < 0.06) { launching.delete(p); b.classList.remove('launching'); el.style.transform = el.style.opacity = ''; continue; }
+    if (style === 'ios') { el.style.transform = `scale(${1 - 0.08 * f})`; el.style.opacity = 1 - 0.45 * f; }
+    else el.style.transform = `translateY(${(up * 0.32 * (b._lh ||= b.offsetHeight) * f).toFixed(1)}px)`; // offsetHeight once: it would force a style pass every step
+  }
+  launchLoop = launching.size ? setTimeout(launchTick, 8) : 0;
+}
+function launchStart(p) {
+  launching.set(p, performance.now());
+  if (!launchLoop) launchTick();
+  setTimeout(() => { if (launching.delete(p)) inst.forEach(it => { if (it.d.id === 'apps') renderTile(it); }); }, 10000);
+}
+// iOS: a card with the icon zooms out of the clicked icon and fades, like an app opening from the home screen
+function launchGhost(btn) {
+  if (S.settings.launchAnim !== 'ios' || reduceMotion.matches) return;
+  const r = btn.getBoundingClientRect(), src = btn.firstElementChild;
+  if (!src) return;
+  const g = document.createElement('div'), G = r.width * 3.4, up = S.settings.edge === 'top' ? 1 : -1;
+  g.className = 'launch-ghost';
+  g.style.width = g.style.height = G + 'px';
+  g.append(src.cloneNode(true));
+  document.body.append(g);
+  // the card is laid out at its final size and scaled down, so it stays sharp as it grows
+  const t0 = performance.now(), cx = r.left + r.width / 2, cy = r.top + r.height / 2, s0 = r.width / G;
+  const step = () => {
+    const t = Math.min(1, (performance.now() - t0) / 420), e = 1 - (1 - t) ** 3, s = s0 + (1 - s0) * e;
+    g.style.transform = `translate(${(cx - G * s / 2).toFixed(1)}px, ${(cy + up * 1.3 * r.height * e - G * s / 2).toFixed(1)}px) scale(${s.toFixed(4)})`;
+    g.style.opacity = t < 0.2 ? 1 : 1 - ((t - 0.2) / 0.8) ** 0.8;
+    t < 1 ? setTimeout(step, 8) : g.remove();
+  };
+  step();
+}
 // the helper pushes the window list the moment it changes; the apps widget's 5 s poll is only a safety net
 // snap sets (windows snapped side by side): the helper reports what is on screen now; a known set outlives minimizing its
 // windows and is dropped once a member closes or a shown member is no longer snapped or sits in another set
@@ -159,7 +268,6 @@ document.addEventListener('pointermove', e => {
     d.from = d.to = d.items.indexOf(d.b);
     clearTimeout(peekTimer); peekFor = null; hideMenu();
     d.b.classList.add('lifted'); d.b.setPointerCapture(e.pointerId);
-    d.b.closest('.w').style.transition = 'none'; // the widget's margin follows magnify() at once, so the pointer maths holds
   }
   // The magnification keeps following the pointer while dragging: the dragged icon moves to the slot under the
   // pointer in the DOM, its neighbours slide (FLIP on `translate`) and magnify() re-spreads the strip around it.
@@ -185,7 +293,6 @@ const dropApp = e => {
   if (!d || e.pointerId !== d.id) return;
   dragApp = null;
   if (!d.live) return;
-  d.b.closest('.w').style.transition = '';
   justDragged = true; setTimeout(() => { justDragged = false; }, 50); // swallow the click that ends the drag
   // commit at once, then slide every icon from where it is on screen to its new slot (FLIP),
   // so a magnify pass right after the drop cannot catch the old order
@@ -229,18 +336,20 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
     all.forEach(r => { if (!order.some(k => same(k, r.path))) order.push(r.path); });
     all.sort((a, b) => order.findIndex(k => same(k, a.path)) - order.findIndex(k => same(k, b.path)));
     ctx.el.style.setProperty('--w', 0.4 + (all.length + 1 + (ctx.cfg.desk ? 1 : 0)) * 0.78);
-    const btn = a => { const ic = iconOf(a.path, ctx, a.wins[0]?.hwnd); const active = a.wins.some(w => w.active); return `<button class="app ${a.wins.length ? 'active' : launching.has(a.path) ? 'launching' : ''}${a.wins.length > 1 ? ' multi' : ''}"${a.pinned ? 'data-pinned="1"' : ''} data-act="app" data-path="${esc(a.path || '')}" ${a.wins.length ? '' : `title="${esc(appName(a.path))}"`} style="${active ? 'background:color-mix(in srgb, var(--tile-hi) 55%, transparent)' : ''}">${ic ? `<img src="${ic}" alt="">` : `<b>${esc(appName(a.path)[0] || '?')}</b>`}</button>`; };
+    const btn = a => { const ic = iconOf(a.path, ctx, a.wins[0]?.hwnd); const active = a.wins.some(w => w.active); return `<button class="app ${a.wins.length ? 'active' : ''}${launching.has(a.path) ? ' launching' : ''}${a.wins.length > 1 ? ' multi' : ''}"${a.pinned ? 'data-pinned="1"' : ''} data-act="app" data-path="${esc(a.path || '')}" ${a.wins.length ? '' : `title="${esc(appName(a.path))}"`} style="${active ? 'background:color-mix(in srgb, var(--tile-hi) 55%, transparent)' : ''}">${ic ? `<img src="${ic}" alt="">` : `<b>${esc(appName(a.path)[0] || '?')}</b>`}</button>`; };
     return `<span class="apps" style="display:flex"><button class="app start" data-act="start" title="Start">${START_LOGO}</button>${ctx.cfg.desk ? `<button class="app desk" data-act="desk" title="Pokaż pulpit">${icon('desktop')}</button>` : ''}${all.map(btn).join('')}</span>`;
   },
   card: (d, ctx) => `<ul class="list">${(d.wins || []).map(w => `<li><span class="grow" data-act="win" data-hwnd="${w.hwnd}" style="cursor:pointer">${esc(w.title)}</span><button class="ic" data-act="close" data-hwnd="${w.hwnd}" title="Zamknij okno">×</button></li>`).join('') || '<li class="muted">Brak otwartych okien</li>'}</ul>
     <div class="row"><button data-act="pin">Przypnij aplikację…</button></div>
     <label class="tog"><input type="checkbox" data-change="deskOpt" ${ctx.cfg.desk ? 'checked' : ''}><span>Przycisk „Pokaż pulpit” obok Start</span></label>
     ${S.pinned.length ? `<h4>Przypięte</h4><ul class="list">${S.pinned.map((p, i) => `<li><span class="grow">${esc(appName(p))}</span><button class="ic" data-act="unpin" data-i="${i}" title="Odepnij">×</button></li>`).join('')}</ul>` : ''}`,
-  // a re-render mid-hover keeps the magnification, applied without the transition so icons do not pop
+  // a re-render mid-hover keeps the magnification: the new icons take the current size and place, then ease on
   rendered: ctx => {
+    if (launching.size) { clearTimeout(launchLoop); launchTick(); } // new icons take the running bounce at once
     const s = ctx.el.querySelector('.apps');
-    if (!s || mag.x == null) return;
-    s.classList.add('instant'); magnify(s); s.offsetWidth; s.classList.remove('instant');
+    if (!s || !ctx.el._magC) return;
+    magApply(ctx.el, 0);
+    if (mag.x != null) magnify(s);
   },
   menu: (ctx, e) => {
     // right-click on Start: the items of Windows' Win+X menu, drawn by us. Windows' own menu is pinned to the hidden
@@ -283,7 +392,7 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
     app: async (ctx, el) => {
       const p = el.dataset.path, w = (ctx.data?.wins || []).filter(x => same(keyOf(x), p));
       if (!w.length) { // bounce until its window shows up (the pushed window list re-renders the strip)
-        launching.add(p); ctx.render(); setTimeout(() => { launching.delete(p); ctx.render(); }, 10000);
+        launchGhost(el); launchStart(p); ctx.render();
         return api.open(p);
       }
       // several windows: pick one in the peek, like the taskbar (a peek already open from hovering stays, without replaying its slide-in)
@@ -293,8 +402,9 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
         if (peekFor === p && m.classList.contains('peek') && !m.hidden) { clearTimeout(m._t); m.classList.remove('out'); return; }
         return showPeek(p);
       }
-      await api.helper('activate', { hwnd: w[0].hwnd, toggle: true }); // minimize it if already in front
-      setTimeout(ctx.refresh, 300);
+      if (!w[0].active) launchGhost(el); // iOS zooms the app open; minimizing gets no zoom
+      showActive(w[0].active ? null : w[0].hwnd); // a click in front minimizes it
+      api.helper('activate', { hwnd: w[0].hwnd, toggle: true }); // the pushed window list confirms (or corrects) the highlight
     },
     win: (ctx, el) => api.helper('activate', { hwnd: el.dataset.hwnd }),
     close: async (ctx, el) => { await api.helper('closeWindow', { hwnd: el.dataset.hwnd }); setTimeout(ctx.refresh, 400); },

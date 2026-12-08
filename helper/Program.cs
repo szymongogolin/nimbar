@@ -686,8 +686,9 @@ static class Helper
                 if (Interlocked.Exchange(ref windowsDirty, 1) == 1) return;
                 _ = Task.Run(async () =>
                 {
-                    // one update for a burst of events; a steady stream (a terminal spinner in its title) refreshes at most ~7 times a second
-                    await Task.Delay((int)Math.Clamp(150 - (Environment.TickCount64 - lastListAt), 40, 150));
+                    // one update for a burst of events; a steady stream (a terminal spinner in its title) refreshes at most ~7 times a second.
+                    // After a quiet spell the first event goes out on the next timer tick (~15 ms), so a switch shows on the dock at once.
+                    await Task.Delay((int)Math.Clamp(150 - (Environment.TickCount64 - lastListAt), 1, 150));
                     windowsDirty = 0;
                     lastListAt = Environment.TickCount64;
                     var s = JsonSerializer.Serialize(ListWindows());

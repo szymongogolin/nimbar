@@ -14,7 +14,7 @@ const S = {
   widgets: [], settings: {}, cfg: {}, conn: {}, todos: [], notes: [], cal: { feeds: [], items: [] }, pinned: [], focusLog: [],
 };
 const DEFAULT_LAYOUT = ['apps', 'now-playing', 'ai-limits', 'cpu', 'ram', 'calendar', 'weather', 'todos', 'clock'];
-const DEFAULT_SETTINGS = { theme: 'glass', size: 'M', clock24: true, edge: 'bottom', align: 'center', hideTaskbar: true, login: false, feedback: '' };
+const DEFAULT_SETTINGS = { theme: 'glass', size: 'M', clock24: true, edge: 'bottom', align: 'center', launchAnim: 'mac', hideTaskbar: true, login: false, feedback: '' };
 let secrets = new Set();
 const persist = k => api.storeSet(k, S[k]);
 
@@ -266,6 +266,7 @@ function settingsHtml() {
     <div class="row">Zegar ${seg('clock24', [[false, '12h'], [true, '24h']])}</div>
     <div class="row">Krawędź ${seg('edge', [['bottom', 'Dół'], ['top', 'Góra']])}</div>
     <div class="row">Położenie ${seg('align', [['left', 'Do lewej'], ['center', 'Na środku']])}</div>
+    <div class="row">Otwieranie aplikacji ${seg('launchAnim', [['mac', 'Podskok'], ['ios', 'iOS'], ['none', 'Bez animacji']])}</div>
     ${tog('hideTaskbar', 'Ukrywaj pasek zadań Windows, gdy dok jest otwarty')}${info.keepTaskbar ? '<small class="muted">Tryb deweloperski (--keep-taskbar): pasek nie jest ukrywany.</small>' : ''}
     ${tog('login', 'Uruchamiaj razem z Windows')}
     <h4>Opinie i pomysły</h4><div class="row"><input data-set-text="feedback" placeholder="Twój e-mail do zgłoszeń" value="${esc(s.feedback)}"><button data-feedback>Napisz</button></div>
@@ -296,7 +297,7 @@ async function updateAct(what) {
 }
 function applySettings() {
   const s = S.settings;
-  document.body.className = `theme-${s.theme} size-${s.size} edge-${s.edge} align-${s.align}`;
+  document.body.className = `theme-${s.theme} size-${s.size} edge-${s.edge} align-${s.align} launch-${s.launchAnim}`;
 }
 async function setSetting(k, v) {
   S.settings[k] = v;

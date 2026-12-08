@@ -95,6 +95,8 @@ test('hit: cursor against window-relative rects, offset by the window position',
   assert.strictEqual(hit.inside(dock, { x: 2700, y: 900 }, b), false); // empty band above the dock clicks through
   assert.strictEqual(hit.inside(dock, { x: 700, y: 1100 }, b), false); // same spot on the other monitor
   assert.strictEqual(hit.inside([], { x: 2700, y: 1100 }, b), false);
-  assert.strictEqual(hit.near({ x: 1900, y: 500 }, b, 48), true);
-  assert.strictEqual(hit.near({ x: 1800, y: 500 }, b, 48), false);
+  assert.strictEqual(hit.near(dock, { x: 2700, y: 950 }, b, 160), true); // the band above the dock
+  assert.strictEqual(hit.near(dock, { x: 2700, y: 600 }, b, 160), false); // inside the window, far from the dock
+  assert.strictEqual(hit.near(dock, { x: 2400, y: 1100 }, b, 160), false); // beside the dock, past the band
+  assert.strictEqual(hit.near([], { x: 2700, y: 1100 }, b, 160), false);
 });
