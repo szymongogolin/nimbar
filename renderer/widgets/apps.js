@@ -51,11 +51,19 @@ function magnify(strip) {
   const j = Math.max(0, Math.min(c.length - 2, c.findIndex((v, i) => x <= (c[i + 1] ?? Infinity))));
   const t = c.length > 1 ? (x - c[j]) / (c[j + 1] - c[j]) : 0, off = x - (nc[j] + t * ((nc[j + 1] ?? nc[j]) - nc[j]));
   mag.s = s; mag.dx = nc.map((v, i) => v + off - c[i]);
-  // "Do lewej": the strip touches the screen edge, so the icons may only spread to the right
-  const left = document.body.classList.contains('align-left'), lo = Math.min(0, mag.dx[0] - w * (s[0] - 1) / 2);
-  if (left && lo < 0) mag.dx = mag.dx.map(v => v - lo);
+  // "Do lewej": no room left of the strip, so the icons left of the pointer squeeze toward the screen edge
+  // (shifting the whole strip right moved the icon under the pointer away from it)
+  const left = document.body.classList.contains('align-left');
+  if (left && mag.x != null) {
+    const p = c.map((v, i) => v + mag.dx[i]);
+    const e = 2 - strip.closest('.w').getBoundingClientRect().left + w * s[0] * 0.34; // the icon image (~64% of the button) stays on screen
+    if (p[0] < e) {
+      const k = p[0] < x ? Math.max(0, (x - e) / (x - p[0])) : 1, q = p.map(v => v < x ? x - (x - v) * k : v), r = Math.max(0, e - q[0]);
+      mag.dx = q.map((v, i) => v + r - c[i]);
+    }
+  }
   btns.forEach((b, i) => { b.style.setProperty('--s', s[i].toFixed(3)); b.style.setProperty('--x', mag.dx[i].toFixed(1) + 'px'); });
-  const grow = Math.max(0, -(mag.dx[0] - w * (s[0] - 1) / 2), mag.dx.at(-1) + w * (s.at(-1) - 1) / 2);
+  const grow = Math.max(0, left ? 0 : -(mag.dx[0] - w * (s[0] - 1) / 2), mag.dx.at(-1) + w * (s.at(-1) - 1) / 2);
   strip.closest('.w').style.margin = mag.x == null ? '' : left ? `0 ${grow.toFixed(1)}px 0 0` : `0 ${grow.toFixed(1)}px`;
   $('#items').classList.toggle('magnify', mag.x != null);
 }
