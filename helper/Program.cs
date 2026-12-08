@@ -401,8 +401,7 @@ static class Helper
                 GetWindowThreadProcessId(fg, out var pid);
                 bool own = IsOwn((int)pid);
                 if (!own && fg != IntPtr.Zero) LastFg = fg;
-                bool fs = !own && IsFullscreen(fg);
-                RECT fr = default; if (fs) GetWindowRect(fg, out fr);
+                CheckFullscreen(); // also catches a remembered fullscreen window that left fullscreen while in the background
                 var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
                 GetLastInputInfo(ref lii);
                 Send(new
@@ -412,8 +411,7 @@ static class Helper
                     {
                         exe = own ? null : ExeName((int)pid),
                         title = own ? null : WindowText(fg),
-                        fullscreen = fs,
-                        fsRect = fs ? new { x = fr.Left, y = fr.Top, width = fr.Right - fr.Left, height = fr.Bottom - fr.Top } : null, // physical px: main finds the monitor
+                        fsRects = FsRects,
                         idleMs = (uint)Environment.TickCount - lii.dwTime
                     }
                 });
@@ -685,18 +683,44 @@ static class Helper
 
     // Sent only when the state (or the fullscreen window's rect) changes. Called on every move of any window, so the cheap
     // rect test comes first and the process lookup only for a window that really covers its monitor.
+    // Per monitor, the topmost real window decides, whether or not it has the focus: a video on the second screen stays
+    // fullscreen while the user clicks the main screen or the dock, and counts again once a window over it is minimized.
     static string lastFs = "";
+    static readonly object FsLock = new();
+    static object[] FsRects = [];
+    static List<IntPtr> TopFullscreen()
+    {
+        var decided = new HashSet<IntPtr>(); var res = new List<IntPtr>();
+        EnumWindows((h, _) => // top of the z-order first
+        {
+            if (!IsWindowVisible(h) || IsIconic(h)) return true;
+            var ex = GetWindowLongPtr(h, -20).ToInt64();
+            if ((ex & 0x20) != 0 || ((ex & 0x80) != 0 && (ex & 0x40000) == 0)) return true; // click-through overlays, tool windows
+            DwmGetWindowAttribute(h, 14, out int cloaked, 4);
+            if (cloaked != 0 || !GetWindowRect(h, out var r) || r.Right - r.Left < 100 || r.Bottom - r.Top < 100) return true; // hidden UWP, invisible stubs
+            var mon = MonitorFromWindow(h, 0); // MONITOR_DEFAULTTONULL: parked off-screen
+            if (mon == IntPtr.Zero || decided.Contains(mon)) return true;
+            GetWindowThreadProcessId(h, out var pid);
+            if (IsOwn((int)pid)) return true; // the dock itself
+            bool fs = IsFullscreen(h);
+            if (!fs && (ex & 0x8) != 0) return true; // a small always-on-top window (picture-in-picture) leaves the video fullscreen
+            decided.Add(mon);
+            if (fs) res.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return res;
+    }
     static void CheckFullscreen()
     {
-        var fg = GetForegroundWindow();
-        bool fs = IsFullscreen(fg);
-        if (fs) { GetWindowThreadProcessId(fg, out var pid); fs = !IsOwn((int)pid); }
-        RECT r = default;
-        if (fs) GetWindowRect(fg, out r);
-        var key = fs ? $"{r.Left},{r.Top},{r.Right},{r.Bottom}" : "";
-        if (key == lastFs) return;
-        lastFs = key;
-        Send(new { @event = "fullscreen", data = new { fullscreen = fs, fsRect = fs ? new { x = r.Left, y = r.Top, width = r.Right - r.Left, height = r.Bottom - r.Top } : null } });
+        lock (FsLock)
+        {
+            var rs = TopFullscreen().Select(h => { GetWindowRect(h, out var r); return r; }).ToArray();
+            var key = string.Join(";", rs.Select(r => $"{r.Left},{r.Top},{r.Right},{r.Bottom}"));
+            if (key == lastFs) return;
+            lastFs = key;
+            FsRects = rs.Select(r => (object)new { x = r.Left, y = r.Top, width = r.Right - r.Left, height = r.Bottom - r.Top }).ToArray(); // physical px: main finds the monitor
+            Send(new { @event = "fullscreen", data = new { fsRects = FsRects } });
+        }
     }
 
     // peek thumbnails of just the asked windows (Electron's desktopCapturer grabs every window and took ~1 s).

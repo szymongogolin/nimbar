@@ -23,7 +23,7 @@ const STORE = path.join(DATA, 'store.json');
 const SECRETS = path.join(DATA, 'secrets.json');
 const KEEP_TASKBAR = process.argv.includes('--keep-taskbar');
 // tile heights; M + 12 = 48 DIP = the Windows 11 taskbar. shortcut: assumes the default taskbar, not the "smaller buttons" option
-const SIZES = { S: 30, M: 36, L: 44 };
+const SIZES = { S: 30, M: 36, L: 40, XL: 44 };
 const PANEL_SPACE = 600;
 
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -100,9 +100,9 @@ function onHelperEvent(ev, data) {
 // hides after it (a hidden window keeps fullscreen video on its fast path); coming back, it shows and fades in.
 const FS_FADE = 180; // ms, the .fs-out transition in style.css
 function setFullscreen(data) {
-  const fsDisplay = data.fullscreen && data.fsRect ? screen.getDisplayMatching(screen.screenToDipRect(null, data.fsRect)).id : null;
+  const fsDisplays = new Set((data.fsRects || []).map(r => screen.getDisplayMatching(screen.screenToDipRect(null, r)).id));
   for (const [id, w] of docks) {
-    const hide = id === fsDisplay;
+    const hide = fsDisplays.has(id);
     if (hide === !!w.fsHidden) continue;
     w.fsHidden = hide;
     clearTimeout(w.fsTimer);

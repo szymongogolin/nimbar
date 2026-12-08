@@ -35,7 +35,8 @@ body { --warn: #f5b041; --bad: #ff6b6b; --good: #4cd28a; }
 /* --dock = --h + 12 (2px gap at the screen edge + 2px gap above + 2x4px padding); keep in sync with SIZES in main.js */
 .size-S { --h: 30px; --u: 44px; --dock: 42px; font-size: 11px; }
 .size-M { --h: 36px; --u: 52px; --dock: 48px; }
-.size-L { --h: 44px; --u: 62px; --dock: 56px; font-size: 13px; }
+.size-L { --h: 40px; --u: 57px; --dock: 52px; --ico: 24px; } /* --ico: the Windows 11 taskbar draws app icons at 24 px */
+.size-XL { --h: 44px; --u: 62px; --dock: 56px; font-size: 13px; }
 
 /* dock */
 #dock { position: fixed; left: 0; right: 0; margin: 0 auto; width: fit-content; max-width: calc(100% - 16px); padding: 4px; border-radius: calc(var(--r) + 4px); background: var(--bg); border: 0; box-shadow: var(--shadow), inset 0 0 0 1px var(--line); color: var(--fg); isolation: isolate; cursor: default; }
@@ -63,6 +64,10 @@ select option { background: Canvas; color: CanvasText; }
 .fs-out .edge-top #dock { translate: 0 -12px; }
 @media (prefers-reduced-motion: reduce) { #dock { transition: none; } }
 .edge-top #dock { top: 2px; }
+/* "Do lewej": a full-width bar, apps pinned to the left edge, every other widget pushed to the right */
+.align-left #dock { left: 2px; right: 2px; width: auto; max-width: none; margin: 0; }
+.align-left .w-apps { order: -1; }
+.align-left #items::before { content: ""; flex: 1; }
 #items { display: flex; gap: var(--gap); overflow-x: auto; scrollbar-width: none; }
 .w { position: relative; flex: none; height: var(--h); width: calc(var(--u) * var(--w)); border-radius: var(--r); background: var(--tile); display: flex; align-items: center; justify-content: center; gap: 5px; padding: 0 6px; overflow: hidden; cursor: pointer; transition: background .15s; white-space: nowrap; }
 .w:hover { background: var(--tile-hi); }
@@ -73,6 +78,7 @@ select option { background: Canvas; color: CanvasText; }
 .stack { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
 .stack b { font-weight: 600; font-size: 1.15em; overflow: hidden; text-overflow: ellipsis; }
 .stack small { font-size: .85em; overflow: hidden; text-overflow: ellipsis; }
+.stack :is(b, small) { padding-bottom: 2px; margin-bottom: -2px; } /* the tight line box clips descenders (the comma and "g" in "wt., 8 gru") */
 .big-num { font-size: 1.6em; font-weight: 600; }
 .ring { position: relative; display: inline-grid; place-items: center; flex: none; }
 .ring svg { position: absolute; inset: 0; }
@@ -193,7 +199,7 @@ select option { background: Canvas; color: CanvasText; }
 .w:has(.apps) { width: auto; padding: 0 4px 0 2px; overflow: visible; transition: margin .14s ease-out; }
 #items.magnify { overflow: visible; }
 /* Start logo and app icons share one size and sit 4px up, leaving a gap above the running-app bar */
-.apps .app.start svg, .apps .app.desk svg, .apps .app img { width: 64%; height: 64%; margin-bottom: 4px; }
+.apps .app.start svg, .apps .app.desk svg, .apps .app img { width: var(--ico, 64%); height: var(--ico, 64%); margin-bottom: 4px; }
 .apps .app:hover { background-color: var(--tile-hi); } /* the same square the active app has, faded in */
 /* the icon being dragged: lifted above its neighbours, following the pointer with no lag */
 .apps .app.lifted { z-index: 2; scale: 1.12; filter: drop-shadow(0 4px 8px rgba(0,0,0,.35)); transition: scale .15s ease-out; cursor: grabbing; /* no transform transition: the icon stays under the pointer */ }

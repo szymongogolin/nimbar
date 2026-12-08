@@ -51,9 +51,12 @@ function magnify(strip) {
   const j = Math.max(0, Math.min(c.length - 2, c.findIndex((v, i) => x <= (c[i + 1] ?? Infinity))));
   const t = c.length > 1 ? (x - c[j]) / (c[j + 1] - c[j]) : 0, off = x - (nc[j] + t * ((nc[j + 1] ?? nc[j]) - nc[j]));
   mag.s = s; mag.dx = nc.map((v, i) => v + off - c[i]);
+  // "Do lewej": the strip touches the screen edge, so the icons may only spread to the right
+  const left = document.body.classList.contains('align-left'), lo = Math.min(0, mag.dx[0] - w * (s[0] - 1) / 2);
+  if (left && lo < 0) mag.dx = mag.dx.map(v => v - lo);
   btns.forEach((b, i) => { b.style.setProperty('--s', s[i].toFixed(3)); b.style.setProperty('--x', mag.dx[i].toFixed(1) + 'px'); });
   const grow = Math.max(0, -(mag.dx[0] - w * (s[0] - 1) / 2), mag.dx.at(-1) + w * (s.at(-1) - 1) / 2);
-  strip.closest('.w').style.margin = mag.x == null ? '' : `0 ${grow.toFixed(1)}px`;
+  strip.closest('.w').style.margin = mag.x == null ? '' : left ? `0 ${grow.toFixed(1)}px 0 0` : `0 ${grow.toFixed(1)}px`;
   $('#items').classList.toggle('magnify', mag.x != null);
 }
 document.addEventListener('mousemove', e => {
