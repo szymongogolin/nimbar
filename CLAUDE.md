@@ -98,7 +98,8 @@ Pomocnicze funkcje z `core.js`: `fmt.*`, `ui.ring/spark/bars/kv/stack…`, `icon
 
 Widżet aplikacji (`apps.js`):
 - przeciąganie oparte na pointer events z animacją FLIP; kolejność zapisuje się w `cfg.order`, przypięte i uruchomione aplikacje mają wspólną kolejność;
-- klik w aplikację z kilkoma oknami aktywuje ostatnio używane okno;
+- aplikacja z kilkoma oknami ma klasę `multi` (dwie kreski pod ikoną), a klik w nią otwiera podgląd okien (`showPeek`) do wyboru;
+- zestawy przyciągniętych okien (snap groups): Windows nie ma na nie API. Helper w `windows` podaje `snap: {g, r}` dla okien z `IsWindowArranged`, niezminimalizowanych i nienachodzących na wyższe w kolejności Z (`g` = monitor, `r` = położenie 0..1 w obszarze roboczym). `noteSnaps` w `apps.js` składa zestawy (≥2 okna na monitorze) i pamięta je, gdy okna są zminimalizowane; podgląd każdej aplikacji z zestawu ma kartę, która aktywuje wszystkie jego okna;
 - przycisk „Pokaż pulpit”: `cfg.desk`.
 
 ## Praca: budowanie, instalacja, test

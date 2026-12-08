@@ -152,6 +152,9 @@ select option { background: Canvas; color: CanvasText; }
 #menu.peek button { position: relative; display: flex; flex-direction: column; gap: 6px; width: 210px; padding: 6px; border-radius: 8px; }
 #menu.peek .thumb { width: 100%; height: 118px; object-fit: contain; border-radius: 6px; background: rgba(0,0,0,.25); }
 #menu.peek .thumb.ico-only { object-fit: none; }
+/* a snap set: each window's thumbnail where it sits on the screen */
+#menu.peek .snapset { position: relative; width: 100%; height: 118px; border-radius: 6px; background: rgba(0,0,0,.25); overflow: hidden; }
+#menu.peek .snapset .thumb { position: absolute; padding: 1px; box-sizing: border-box; background: none; border-radius: 4px; }
 #menu.peek .peek-t { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
 #menu.peek .peek-t img { width: 16px; height: 16px; flex: none; }
 #menu.peek .peek-t span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -209,6 +212,8 @@ select option { background: Canvas; color: CanvasText; }
 @keyframes launch { 50% { transform: translateY(-5px); } }
 @media (prefers-reduced-motion: reduce) { .apps .app.launching > * { animation: none; opacity: .6; } .apps .app { transition: none; } }
 .apps .app.active::after { content: ""; position: absolute; bottom: 1px; width: 14px; height: 3px; border-radius: 2px; background: var(--accent); }
+/* more than one window: two short bars instead of one, like the stacked button of the old taskbar */
+.apps .app.multi::after { width: 6px; translate: -5px 0; box-shadow: 10px 0 var(--accent); }
 
 .wall { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .wall img { width: 100%; aspect-ratio: 16/10; object-fit: cover; border-radius: 6px; cursor: pointer; }

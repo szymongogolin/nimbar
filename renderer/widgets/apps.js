@@ -88,23 +88,28 @@ const thumbCache = new Map();
 async function showPeek(path) {
   const b = peekBtn(path);
   if (!b) return;
-  const wins = (inst.get(b.closest('.w')?.dataset.uid)?.data?.wins || []).filter(w => same(keyOf(w), b.dataset.path));
+  const all = inst.get(b.closest('.w')?.dataset.uid)?.data?.wins || [];
+  const wins = all.filter(w => same(keyOf(w), b.dataset.path));
   if (!wins.length) return;
   peekFor = path;
-  const ic = iconOf(path) || '', th = w => thumbCache.get(String(w.hwnd));
+  const ic = iconOf(path) || '', th = h => thumbCache.get(String(h)), mine = h => wins.some(w => w.hwnd === h);
+  // the snap sets this app's windows belong to: one more entry that brings the whole layout back
+  const sets = snapSets.filter(s => s.hwnds.some(mine)), winOf = h => all.find(w => w.hwnd === h);
   const r = b.getBoundingClientRect(), top = S.settings.edge === 'top';
-  showMenu(0, top ? r.bottom + 10 : r.top - 10, wins.map(w => [
-    `<img class="thumb${th(w) ? '' : ' ico-only'}" data-thumb="${w.hwnd}" src="${th(w) || ic}" alt=""><span class="peek-t">${ic ? `<img src="${ic}" alt="">` : ''}<span>${esc(w.title)}</span></span><i class="peek-x" data-close-hwnd="${w.hwnd}" title="Zamknij okno">×</i>`,
+  showMenu(0, top ? r.bottom + 10 : r.top - 10, [...wins.map(w => [
+    `<img class="thumb${th(w.hwnd) ? '' : ' ico-only'}" data-thumb="${w.hwnd}" src="${th(w.hwnd) || ic}" alt=""><span class="peek-t">${ic ? `<img src="${ic}" alt="">` : ''}<span>${esc(w.title)}</span></span><i class="peek-x" data-close-hwnd="${w.hwnd}" title="Zamknij okno">×</i>`,
     ev => api.helper(ev?.target.closest('[data-close-hwnd]') ? 'closeWindow' : 'activate', { hwnd: w.hwnd }),
-  ]), 'peek');
+  ]), ...sets.map(s => [
+    `<span class="snapset">${s.hwnds.map(h => { const [x, y, w, hh] = s.r[h], i = iconOf(keyOf(winOf(h))) || ''; return `<img class="thumb${th(h) ? '' : ' ico-only'}" data-thumb="${h}" src="${th(h) || i}" style="left:${x * 100}%;top:${y * 100}%;width:${w * 100}%;height:${hh * 100}%" alt="">`; }).join('')}</span><span class="peek-t"><span>${esc(s.hwnds.map(h => appName(keyOf(winOf(h)))).join(' + '))}</span></span>`,
+    async () => { for (const h of [...s.hwnds.filter(h => !mine(h)), ...s.hwnds.filter(mine)]) await api.helper('activate', { hwnd: h }); }, // this app's window ends up in front
+  ])], 'peek');
   const m = $('#menu');
   m.style.left = clamp(r.left + r.width / 2 - m.offsetWidth / 2, 4, innerWidth - m.offsetWidth - 4) + 'px';
-  const thumbs = await api.thumbs(wins.map(w => w.hwnd)).catch(() => ({}));
+  const thumbs = await api.thumbs([...new Set([...wins.map(w => w.hwnd), ...sets.flatMap(s => s.hwnds)])]).catch(() => ({}));
   if (thumbCache.size > 60) thumbCache.clear(); // windows come and go; a bounded cache is enough
   for (const [h, u] of Object.entries(thumbs)) {
     thumbCache.set(h, u);
-    const img = peekFor === path && m.matches('.peek:not([hidden])') && m.querySelector(`[data-thumb="${h}"]`);
-    if (img) { img.src = u; img.classList.remove('ico-only'); }
+    if (peekFor === path && m.matches('.peek:not([hidden])')) m.querySelectorAll(`[data-thumb="${h}"]`).forEach(img => { img.src = u; img.classList.remove('ico-only'); });
   }
 }
 document.addEventListener('mouseover', e => {
@@ -123,10 +128,19 @@ document.addEventListener('mouseover', e => {
 let order = [];
 const launching = new Set();
 // the helper pushes the window list the moment it changes; the apps widget's 5 s poll is only a safety net
-// when each window was last in front: a click on an app with several windows brings back the one used last
-const winLastActive = new Map(); let activeTick = 0;
-const noteActive = wins => { (wins || []).forEach(w => { if (w.active) winLastActive.set(w.hwnd, ++activeTick); }); if (winLastActive.size > 200) winLastActive.clear(); return wins; };
-const lastUsedWin = ws => [...ws].sort((a, b) => (winLastActive.get(b.hwnd) || 0) - (winLastActive.get(a.hwnd) || 0) || a.minimized - b.minimized)[0]; // ties: z-order, visible first
+// snap sets (windows snapped side by side): the helper reports what is on screen now; a known set outlives minimizing its
+// windows and is dropped once a member closes or a shown member is no longer snapped or sits in another set
+let snapSets = [];
+function noteSnaps(wins) {
+  wins ||= [];
+  const by = new Map(wins.map(w => [w.hwnd, w])), live = new Map();
+  wins.forEach(w => { if (w.snap) live.set(w.snap.g, [...(live.get(w.snap.g) || []), w]); });
+  const fresh = [...live.values()].filter(ws => ws.length > 1).map(ws => ({ hwnds: ws.map(w => w.hwnd).sort(), r: Object.fromEntries(ws.map(w => [w.hwnd, w.snap.r])) }));
+  const key = s => s.hwnds.join(), inFresh = h => fresh.some(f => f.hwnds.includes(h));
+  snapSets = [...fresh, ...snapSets.filter(s => !fresh.some(f => key(f) === key(s)) &&
+    s.hwnds.every(h => by.has(h) && (by.get(h).minimized || by.get(h).snap && !inFresh(h))))];
+  return wins;
+}
 // drag an icon to reorder, like a dock: the icon follows the pointer and its neighbours slide aside.
 // Any icon can go anywhere; the order is saved in the widget's settings.
 let dragApp = null, justDragged = false;
@@ -193,10 +207,10 @@ document.addEventListener('pointercancel', dropApp);
 document.addEventListener('click', e => { if (justDragged) { justDragged = false; e.stopPropagation(); e.preventDefault(); } }, true);
 // the apps widget itself is draggable: an icon drag must not start the browser's drag of the whole widget
 document.addEventListener('dragstart', e => { if (dragApp) { e.preventDefault(); e.stopPropagation(); } }, true);
-api.on('windows', wins => inst.forEach(it => { if (dragApp?.live) return; if (it.d.id === 'apps') { it.data = { wins: noteActive(wins) }; renderTile(it); } }));
+api.on('windows', wins => inst.forEach(it => { if (dragApp?.live) return; if (it.d.id === 'apps') { it.data = { wins: noteSnaps(wins) }; renderTile(it); } }));
 
 def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, przypięte aplikacje i każde otwarte okno.', w: 3, every: 5000, defaults: { desk: true },
-  data: async () => ({ wins: noteActive(await api.helper('windows')) }),
+  data: async () => ({ wins: noteSnaps(await api.helper('windows')) }),
   tile: (d, ctx) => {
     const wins = d.wins || [];
     const pinned = S.pinned.map(p => ({ path: p, pinned: true, wins: wins.filter(w => same(keyOf(w), p)) }));
@@ -215,7 +229,7 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
     all.forEach(r => { if (!order.some(k => same(k, r.path))) order.push(r.path); });
     all.sort((a, b) => order.findIndex(k => same(k, a.path)) - order.findIndex(k => same(k, b.path)));
     ctx.el.style.setProperty('--w', 0.4 + (all.length + 1 + (ctx.cfg.desk ? 1 : 0)) * 0.78);
-    const btn = a => { const ic = iconOf(a.path, ctx, a.wins[0]?.hwnd); const active = a.wins.some(w => w.active); return `<button class="app ${a.wins.length ? 'active' : launching.has(a.path) ? 'launching' : ''}" ${a.pinned ? 'data-pinned="1"' : ''} data-act="app" data-path="${esc(a.path || '')}" ${a.wins.length ? '' : `title="${esc(appName(a.path))}"`} style="${active ? 'background:var(--tile-hi)' : ''}">${ic ? `<img src="${ic}" alt="">` : `<b>${esc(appName(a.path)[0] || '?')}</b>`}</button>`; };
+    const btn = a => { const ic = iconOf(a.path, ctx, a.wins[0]?.hwnd); const active = a.wins.some(w => w.active); return `<button class="app ${a.wins.length ? 'active' : launching.has(a.path) ? 'launching' : ''}${a.wins.length > 1 ? ' multi' : ''}"${a.pinned ? 'data-pinned="1"' : ''} data-act="app" data-path="${esc(a.path || '')}" ${a.wins.length ? '' : `title="${esc(appName(a.path))}"`} style="${active ? 'background:color-mix(in srgb, var(--tile-hi) 55%, transparent)' : ''}">${ic ? `<img src="${ic}" alt="">` : `<b>${esc(appName(a.path)[0] || '?')}</b>`}</button>`; };
     return `<span class="apps" style="display:flex"><button class="app start" data-act="start" title="Start">${START_LOGO}</button>${ctx.cfg.desk ? `<button class="app desk" data-act="desk" title="Pokaż pulpit">${icon('desktop')}</button>` : ''}${all.map(btn).join('')}</span>`;
   },
   card: (d, ctx) => `<ul class="list">${(d.wins || []).map(w => `<li><span class="grow" data-act="win" data-hwnd="${w.hwnd}" style="cursor:pointer">${esc(w.title)}</span><button class="ic" data-act="close" data-hwnd="${w.hwnd}" title="Zamknij okno">×</button></li>`).join('') || '<li class="muted">Brak otwartych okien</li>'}</ul>
@@ -272,8 +286,14 @@ def({ id: 'apps', cat: 'Aplikacje i pliki', name: 'Aplikacje', desc: 'Start, prz
         launching.add(p); ctx.render(); setTimeout(() => { launching.delete(p); ctx.render(); }, 10000);
         return api.open(p);
       }
-      // several windows: the one used last (hover still shows the peek to pick another); minimize it if already in front
-      await api.helper('activate', { hwnd: lastUsedWin(w).hwnd, toggle: true });
+      // several windows: pick one in the peek, like the taskbar (a peek already open from hovering stays, without replaying its slide-in)
+      if (w.length > 1) {
+        clearTimeout(peekTimer);
+        const m = $('#menu');
+        if (peekFor === p && m.classList.contains('peek') && !m.hidden) { clearTimeout(m._t); m.classList.remove('out'); return; }
+        return showPeek(p);
+      }
+      await api.helper('activate', { hwnd: w[0].hwnd, toggle: true }); // minimize it if already in front
       setTimeout(ctx.refresh, 300);
     },
     win: (ctx, el) => api.helper('activate', { hwnd: el.dataset.hwnd }),

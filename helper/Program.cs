@@ -521,7 +521,7 @@ static class Helper
     static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, (uint pid, bool own, string path, string app)> WinInfo = new();
     static object ListWindows()
     {
-        var list = new List<object>();
+        var rows = new List<(IntPtr h, string path, string app)>();
         var seen = new HashSet<IntPtr>(); var alive = new HashSet<IntPtr>();
         var fg = LastFg;
         EnumWindows((h, _) =>
@@ -545,12 +545,32 @@ static class Helper
             alive.Add(h);
             if (wi.own) return true;
             seen.Add(h);
-            list.Add(new { hwnd = h.ToInt64().ToString(), title = WindowText(h), wi.path, wi.app, active = h == fg, minimized = IsIconic(h) });
+            rows.Add((h, wi.path, wi.app));
             return true;
         }, IntPtr.Zero);
         foreach (var k in WinInfo.Keys) if (!alive.Contains(k)) WinInfo.TryRemove(k, out _);
         Listed = seen;
-        return list;
+        // snap groups, like the taskbar's: per monitor, the topmost snapped windows that do not overlap; two or more make a set
+        // (the dock groups them by `g`). A lone snapped window is reported too, so the dock keeps a set with a minimized member.
+        // shortcut: Windows keeps no public list of its snap groups, so this one is rebuilt from what is on screen now
+        var tiles = new Dictionary<IntPtr, List<(IntPtr h, RECT r)>>();
+        foreach (var (h, _, _) in rows)
+        {
+            if (IsIconic(h) || !IsWindowArranged(h) || DwmGetWindowRect(h, 9, out var r, 16) != 0) continue; // DWMWA_EXTENDED_FRAME_BOUNDS
+            var mon = MonitorFromWindow(h, 2);
+            if (!tiles.TryGetValue(mon, out var l)) tiles[mon] = l = new();
+            if (!l.Any(o => Math.Min(o.r.Right, r.Right) - Math.Max(o.r.Left, r.Left) > 8 && Math.Min(o.r.Bottom, r.Bottom) - Math.Max(o.r.Top, r.Top) > 8)) l.Add((h, r));
+        }
+        var snap = new Dictionary<IntPtr, object>();
+        foreach (var (mon, l) in tiles)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            GetMonitorInfo(mon, ref mi);
+            var w = mi.rcWork; double ww = Math.Max(1, w.Right - w.Left), wh = Math.Max(1, w.Bottom - w.Top);
+            foreach (var (h, r) in l) // where the window sits on its monitor, 0..1: the dock draws the set's layout from it
+                snap[h] = new { g = mon.ToInt64().ToString(), r = new[] { (r.Left - w.Left) / ww, (r.Top - w.Top) / wh, (r.Right - r.Left) / ww, (r.Bottom - r.Top) / wh }.Select(v => Math.Round(Math.Clamp(v, 0, 1), 3)).ToArray() };
+        }
+        return rows.Select(x => (object)new { hwnd = x.h.ToInt64().ToString(), title = WindowText(x.h), x.path, x.app, active = x.h == fg, minimized = IsIconic(x.h), snap = snap.GetValueOrDefault(x.h) }).ToList();
     }
     static string WindowAumid(IntPtr h)
     {
@@ -676,8 +696,8 @@ static class Helper
                     SendLine("{\"event\":\"windows\",\"data\":" + s + "}");
                 });
             };
-            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800C), (0x8017, 0x8018) })
-                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MINIMIZE start/end, DESTROY/SHOW/HIDE, LOCATIONCHANGE/NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
+            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x000B, 0x000B), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800C), (0x8017, 0x8018) })
+                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MOVESIZEEND (a window dragged into a snap zone), MINIMIZE start/end, DESTROY/SHOW/HIDE, LOCATIONCHANGE/NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
             while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref msg);
         }) { IsBackground = true }.Start();
     }
@@ -1133,6 +1153,7 @@ static class Helper
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32")] static extern bool IsWindowArranged(IntPtr h);
     [DllImport("user32")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
     [DllImport("user32")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
