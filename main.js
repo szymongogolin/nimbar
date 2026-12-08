@@ -8,6 +8,7 @@ const v8 = require('v8'), vm = require('vm'), crypto = require('crypto');
 const screentime = require('./lib/screentime');
 const aiLocal = require('./lib/ai-local');
 const secretsLib = require('./lib/secrets');
+const hit = require('./lib/hit');
 
 if (!app.requestSingleInstanceLock()) app.quit();
 // a small dock needs no GPU acceleration: software compositing draws it fine and the GPU process shrinks by ~100 MB
@@ -23,7 +24,7 @@ const STORE = path.join(DATA, 'store.json');
 const SECRETS = path.join(DATA, 'secrets.json');
 const KEEP_TASKBAR = process.argv.includes('--keep-taskbar');
 // tile heights; M + 12 = 48 DIP = the Windows 11 taskbar. shortcut: assumes the default taskbar, not the "smaller buttons" option
-const SIZES = { S: 30, M: 36, L: 44 };
+const SIZES = { S: 30, M: 36, L: 40, XL: 44 };
 const PANEL_SPACE = 600;
 
 const readJson = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -94,25 +95,48 @@ function onHelperEvent(ev, data) {
     // after sleep or a lock screen Windows can push the window into the work area or up to the top; put it back
     if (!w.fsHidden) { const d = displayOf(id), g = d && geometry(d), b = w.getBounds(); if (g && ['x', 'y', 'width', 'height'].some(k => Math.abs(b[k] - g[k]) > 2)) placeWindow(id); }
   }
-  sendAll('tick', data);
+  for (const w of docks.values()) if (!w.fsHidden) w.webContents.send('tick', data); // a hidden dock needs no per-second wake-up
 }
 // A fullscreen window (game, video) hides only the dock on its own monitor. The dock fades out first and the window
 // hides after it (a hidden window keeps fullscreen video on its fast path); coming back, it shows and fades in.
 const FS_FADE = 180; // ms, the .fs-out transition in style.css
 function setFullscreen(data) {
-  const fsDisplay = data.fullscreen && data.fsRect ? screen.getDisplayMatching(screen.screenToDipRect(null, data.fsRect)).id : null;
+  const fsDisplays = new Set((data.fsRects || []).map(r => screen.getDisplayMatching(screen.screenToDipRect(null, r)).id));
   for (const [id, w] of docks) {
-    const hide = id === fsDisplay;
+    const hide = fsDisplays.has(id);
     if (hide === !!w.fsHidden) continue;
     w.fsHidden = hide;
     clearTimeout(w.fsTimer);
     if (hide) { w.webContents.send('fullscreen', true); w.fsTimer = setTimeout(() => w.hide(), FS_FADE); }
-    else { w.showInactive(); w.webContents.send('fullscreen', false); }
+    else { w.showInactive(); w.webContents.send('fullscreen', false); startPoll(); }
   }
 }
 
 // ---------- dock windows: one per monitor, the primary one first ----------
 const docks = new Map(); // display id -> BrowserWindow
+// Click-through (idea from Lucent): each renderer reports its clickable rects (core.js sendHit) and this loop checks the
+// cursor against them. Electron's setIgnoreMouseEvents forward mode would install a global WH_MOUSE_LL hook on
+// main's thread instead, so every mouse move in Windows waited for main (the mouse lagged while main read AI transcripts).
+let pollTimer = null, lastPt = null;
+function pollCursor() {
+  pollTimer = null;
+  const pt = screen.getCursorScreenPoint(), still = lastPt?.x === pt.x && lastPt?.y === pt.y;
+  lastPt = pt;
+  let live = false, every = 100;
+  for (const w of docks.values()) {
+    if (w.fsHidden || w.isDestroyed()) continue;
+    live = true;
+    const b = w.getBounds(), on = !!w.capture || hit.inside(w.hit || [], pt, b);
+    if (on !== !!w.interactive) { w.interactive = on; w.setIgnoreMouseEvents(!on); w.webContents.send('hover', on); }
+    // ~60 Hz while the cursor moves near the clickable parts, so the dock reacts on the first frame; 30 Hz over the rest
+    // of the window (and for a cursor resting near the dock), so a flick to the screen edge is still caught before its click.
+    // Main's timers tick every 15.6 ms (measured: setTimeout 16 → 31 ms, 33 → 47 ms), hence 15 and 31.
+    if (!still && (on || hit.near(w.hit || [], pt, b, 160))) every = 15;
+    else if (hit.inside([[0, 0, b.width, b.height]], pt, b)) every = Math.min(every, 31);
+  }
+  if (live) pollTimer = setTimeout(pollCursor, every); // none while every dock is hidden for a fullscreen app
+}
+const startPoll = () => { if (!pollTimer) pollCursor(); };
 let primaryId = null;
 const sendAll = (ch, data) => { for (const w of docks.values()) w.webContents.send(ch, data); };
 const displayOf = id => screen.getAllDisplays().find(d => d.id === id);
@@ -146,7 +170,8 @@ function createWindow(d) {
   });
   docks.set(d.id, w);
   w.setAlwaysOnTop(true, 'pop-up-menu');
-  w.setIgnoreMouseEvents(true, { forward: true });
+  w.setIgnoreMouseEvents(true);
+  startPoll();
   placeWindow(d.id);
   setTimeout(() => placeWindow(d.id), 1500); // helper may start after the window; register the AppBar once it is up
   // the primary dock alone shows notifications, so they don't pop up once per monitor
@@ -190,7 +215,7 @@ function cpuLoad() {
 }
 
 // ---------- IPC ----------
-const HELPER_BLOCK = new Set(['taskbar', 'appbar', 'appbarRemove']);
+const HELPER_BLOCK = new Set(['taskbar', 'appbar', 'appbarRemove', 'trimProcs']);
 function getSecret(k) {
   const v = secrets[k];
   if (!v) return null;
@@ -300,6 +325,14 @@ v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc');
 let gcTimer; const gcSoon = () => { clearTimeout(gcTimer); gcTimer = setTimeout(gc, 2000); };
 setInterval(gc, 120e3).unref(); // like the renderer's purge: icon and IPC garbage would otherwise sit in the heap for minutes
+// The dock idles almost all the time (idea from Lucent): its Electron processes hand idle pages back to Windows 15 s after
+// start and every 5 min. Lowers the working set (Task Manager), not the private commit. Not while the cursor is on a
+// visible dock: the pages would fault straight back in mid-use.
+const trimNow = () => {
+  if (!helper || [...docks.values()].some(w => w.interactive && w.isVisible())) return;
+  hcall('trimProcs', { pids: app.getAppMetrics().map(m => m.pid) }).catch(() => {});
+};
+setInterval(trimNow, 5 * 60e3).unref();
 ipcMain.handle('ai', async (_, kind) => { try { return await aiLocal.read(kind); } finally { gcSoon(); } });
 
 // ---------- updates from GitHub releases ----------
@@ -370,7 +403,7 @@ ipcMain.handle('taskbarPins', () => {
 });
 ipcMain.handle('dock', (e, what, v) => {
   const win = BrowserWindow.fromWebContents(e.sender); // the dock on the monitor that asked
-  if (what === 'interactive') win?.setIgnoreMouseEvents(!v, { forward: true });
+  if (what === 'hit' && win && Array.isArray(v?.rects)) { win.hit = v.rects; win.capture = !!v.capture; }
   if (what === 'focus') win?.focus();
   if (what === 'quit') app.quit();
   return true;
@@ -385,7 +418,7 @@ const takeInstallerChoice = () => {
   const f = path.join(path.dirname(process.execPath), 'autostart-choice');
   try { const v = fs.readFileSync(f, 'utf8').trim(); fs.unlinkSync(f); store.settings = { ...store.settings, login: v === '1' }; saveStore(); } catch {}
 };
-app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindows(); });
+app.whenReady().then(() => { if (app.isPackaged) { takeInstallerChoice(); applyLogin(); } startHelper(); createWindows(); setTimeout(trimNow, 15e3); });
 app.on('second-instance', () => { for (const w of docks.values()) w.showInactive(); });
 app.on('before-quit', () => {
   quitting = true;

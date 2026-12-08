@@ -17,6 +17,11 @@ input[type=range] { padding: 0; margin: 6px 0; border: 0; background: none; acce
 .mix small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mix > b { width: 26px; text-align: right; font-variant-numeric: tabular-nums; }
 .mix button.ic { opacity: 1; display: grid; place-items: center; }
+/* the output's master volume is a card; its apps hang below it on an indented line */
+.mix[data-key=""] { background: var(--tile-hi); border-radius: 10px; padding: 4px 8px; margin-top: 12px; }
+.mix[data-key=""]:first-child { margin-top: 0; }
+.mix[data-key=""] small { color: var(--fg); }
+.mix:not([data-key=""]) { margin: -4px 0 -4px 16px; padding: 4px 0 4px 10px; border-left: 2px solid var(--line); } /* -4px cancels .pbody's gap: one unbroken line */
 textarea { resize: vertical; min-height: 90px; }
 a { color: var(--accent); }
 small, .muted { color: var(--muted); }
@@ -35,7 +40,8 @@ body { --warn: #f5b041; --bad: #ff6b6b; --good: #4cd28a; }
 /* --dock = --h + 12 (2px gap at the screen edge + 2px gap above + 2x4px padding); keep in sync with SIZES in main.js */
 .size-S { --h: 30px; --u: 44px; --dock: 42px; font-size: 11px; }
 .size-M { --h: 36px; --u: 52px; --dock: 48px; }
-.size-L { --h: 44px; --u: 62px; --dock: 56px; font-size: 13px; }
+.size-L { --h: 40px; --u: 57px; --dock: 52px; --ico: 24px; } /* --ico: the Windows 11 taskbar draws app icons at 24 px */
+.size-XL { --h: 44px; --u: 62px; --dock: 56px; font-size: 13px; }
 
 /* dock */
 #dock { position: fixed; left: 0; right: 0; margin: 0 auto; width: fit-content; max-width: calc(100% - 16px); padding: 4px; border-radius: calc(var(--r) + 4px); background: var(--bg); border: 0; box-shadow: var(--shadow), inset 0 0 0 1px var(--line); color: var(--fg); isolation: isolate; cursor: default; }
@@ -63,6 +69,10 @@ select option { background: Canvas; color: CanvasText; }
 .fs-out .edge-top #dock { translate: 0 -12px; }
 @media (prefers-reduced-motion: reduce) { #dock { transition: none; } }
 .edge-top #dock { top: 2px; }
+/* "Do lewej": a full-width bar, apps pinned to the left edge, every other widget pushed to the right */
+.align-left #dock { left: 2px; right: 2px; width: auto; max-width: none; margin: 0; }
+.align-left .w-apps { order: -1; }
+.align-left #items::before { content: ""; flex: 1; }
 #items { display: flex; gap: var(--gap); overflow-x: auto; scrollbar-width: none; }
 .w { position: relative; flex: none; height: var(--h); width: calc(var(--u) * var(--w)); border-radius: var(--r); background: var(--tile); display: flex; align-items: center; justify-content: center; gap: 5px; padding: 0 6px; overflow: hidden; cursor: pointer; transition: background .15s; white-space: nowrap; }
 .w:hover { background: var(--tile-hi); }
@@ -73,6 +83,7 @@ select option { background: Canvas; color: CanvasText; }
 .stack { display: flex; flex-direction: column; line-height: 1.15; min-width: 0; }
 .stack b { font-weight: 600; font-size: 1.15em; overflow: hidden; text-overflow: ellipsis; }
 .stack small { font-size: .85em; overflow: hidden; text-overflow: ellipsis; }
+.stack :is(b, small) { padding-bottom: 2px; margin-bottom: -2px; } /* the tight line box clips descenders (the comma and "g" in "wt., 8 gru") */
 .big-num { font-size: 1.6em; font-weight: 600; }
 .ring { position: relative; display: inline-grid; place-items: center; flex: none; }
 .ring svg { position: absolute; inset: 0; }
@@ -146,6 +157,9 @@ select option { background: Canvas; color: CanvasText; }
 #menu.peek button { position: relative; display: flex; flex-direction: column; gap: 6px; width: 210px; padding: 6px; border-radius: 8px; }
 #menu.peek .thumb { width: 100%; height: 118px; object-fit: contain; border-radius: 6px; background: rgba(0,0,0,.25); }
 #menu.peek .thumb.ico-only { object-fit: none; }
+/* a snap set: each window's thumbnail where it sits on the screen */
+#menu.peek .snapset { position: relative; width: 100%; height: 118px; border-radius: 6px; background: rgba(0,0,0,.25); overflow: hidden; }
+#menu.peek .snapset .thumb { position: absolute; padding: 1px; box-sizing: border-box; background: none; border-radius: 4px; }
 #menu.peek .peek-t { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
 #menu.peek .peek-t img { width: 16px; height: 16px; flex: none; }
 #menu.peek .peek-t span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -188,21 +202,28 @@ select option { background: Canvas; color: CanvasText; }
 .ctrl button { border-radius: 50%; width: 34px; height: 34px; padding: 0; }
 .apps { gap: 2px; padding: 0; }
 .apps .app { width: var(--h); height: var(--h); border-radius: 10px; display: grid; place-items: center; border: 0; padding: 0; position: relative; background: none;
-  transform: translateX(var(--x, 0px)) scale(var(--s, 1)); transform-origin: 50% 100%; transition: transform .14s ease-out, translate .22s cubic-bezier(.2, .8, .2, 1), scale .15s ease-out, background-color .2s ease; will-change: transform; }
+  transform: translateX(var(--x, 0px)) scale(var(--s, 1)); transform-origin: 50% 100%; /* transform eases in JS (apps.js magApply) */ transition: translate .22s cubic-bezier(.2, .8, .2, 1), scale .15s ease-out, background-color .2s ease; will-change: transform; }
 .edge-top .apps .app { transform-origin: 50% 0; }
-.w:has(.apps) { width: auto; padding: 0 4px 0 2px; overflow: visible; transition: margin .14s ease-out; }
+.w:has(.apps) { width: auto; padding: 0 4px 0 2px; overflow: visible; }
 #items.magnify { overflow: visible; }
 /* Start logo and app icons share one size and sit 4px up, leaving a gap above the running-app bar */
-.apps .app.start svg, .apps .app.desk svg, .apps .app img { width: 64%; height: 64%; margin-bottom: 4px; }
+.apps .app.start svg, .apps .app.desk svg, .apps .app img { width: var(--ico, 64%); height: var(--ico, 64%); margin-bottom: 4px; }
 .apps .app:hover { background-color: var(--tile-hi); } /* the same square the active app has, faded in */
 /* the icon being dragged: lifted above its neighbours, following the pointer with no lag */
 .apps .app.lifted { z-index: 2; scale: 1.12; filter: drop-shadow(0 4px 8px rgba(0,0,0,.35)); transition: scale .15s ease-out; cursor: grabbing; /* no transform transition: the icon stays under the pointer */ }
 .apps.instant .app { transition: none !important; } /* re-render mid-hover: no pop */
-/* a launched app bounces until its window appears */
-.apps .app.launching > * { animation: launch .7s ease-in-out infinite; }
-@keyframes launch { 50% { transform: translateY(-5px); } }
-@media (prefers-reduced-motion: reduce) { .apps .app.launching > * { animation: none; opacity: .6; } .apps .app { transition: none; } }
+/* a launched app bounces (macOS) or pulses (iOS) until its window appears; the motion is stepped in JS (apps.js launchTick):
+   a CSS animation would draw at the monitor's 500 Hz and restart whenever the strip is rebuilt */
+.apps .app.launching > * { will-change: transform, opacity; }
+/* iOS: the icon dips and darkens under the finger, then a card zooms out of it (launchGhost) */
+.launch-ios .apps .app:active > * { scale: .86; filter: brightness(.7); transition: scale .1s ease-out, filter .1s; }
+.launch-ghost { position: fixed; left: 0; top: 0; z-index: 50; pointer-events: none; display: grid; place-items: center; border-radius: 23%;
+  background: rgba(255, 255, 255, .2); border: 1px solid rgba(255, 255, 255, .25); will-change: transform, opacity; transform-origin: 0 0; }
+.launch-ghost > * { width: 64%; height: 64%; }
+@media (prefers-reduced-motion: reduce) { .apps .app.launching > * { opacity: .6; } .apps .app { transition: none; } }
 .apps .app.active::after { content: ""; position: absolute; bottom: 1px; width: 14px; height: 3px; border-radius: 2px; background: var(--accent); }
+/* more than one window: two short bars instead of one, like the stacked button of the old taskbar */
+.apps .app.multi::after { width: 6px; translate: -5px 0; box-shadow: 10px 0 var(--accent); }
 
 .wall { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .wall img { width: 100%; aspect-ratio: 16/10; object-fit: cover; border-radius: 6px; cursor: pointer; }

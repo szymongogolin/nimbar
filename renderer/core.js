@@ -14,7 +14,7 @@ const S = {
   widgets: [], settings: {}, cfg: {}, conn: {}, todos: [], notes: [], cal: { feeds: [], items: [] }, pinned: [], focusLog: [],
 };
 const DEFAULT_LAYOUT = ['apps', 'now-playing', 'ai-limits', 'cpu', 'ram', 'calendar', 'weather', 'todos', 'clock'];
-const DEFAULT_SETTINGS = { theme: 'glass', size: 'M', clock24: true, edge: 'bottom', hideTaskbar: true, login: false, feedback: '' };
+const DEFAULT_SETTINGS = { theme: 'glass', size: 'M', clock24: true, edge: 'bottom', align: 'center', launchAnim: 'mac', hideTaskbar: true, login: false, feedback: '' };
 let secrets = new Set();
 const persist = k => api.storeSet(k, S[k]);
 
@@ -117,7 +117,7 @@ function addInstance(w) {
   if (d.id !== 'apps') it.el.title = d.name; // the apps strip shows its own window peek instead
   inst.set(w.uid, it);
   update(it);
-  if (d.every) it.timer = setInterval(() => update(it), d.every);
+  if (d.every) it.timer = setInterval(() => fsHidden || update(it), d.every); // nobody sees a dock hidden by a fullscreen app
   return it;
 }
 function removeInstance(uid) {
@@ -127,6 +127,7 @@ function removeInstance(uid) {
 
 async function update(it) {
   const d = it.d;
+  it.at = Date.now();
   try {
     if (!hasConn(d) || (!d.data && d.sample)) { it.sample = true; it.data = sampleOf(d, it.ctx); }
     else if (d.data) {
@@ -155,10 +156,14 @@ function renderTile(it) {
   it.d.rendered?.(it.ctx);
 }
 
+// docks on the other monitors show only the apps strip and the clock; every other widget stays on the primary one
+const SIDE_WIDGETS = new Set(['apps', 'clock', 'clock-weather', 'segment-clock', 'today', 'flip-clock']);
+const shownWidgets = () => IS_PRIMARY ? S.widgets : S.widgets.filter(w => SIDE_WIDGETS.has(w.id));
 function rebuildDock() {
-  const keep = new Set(S.widgets.map(w => w.uid));
+  const shown = shownWidgets();
+  const keep = new Set(shown.map(w => w.uid));
   for (const uid of [...inst.keys()]) if (!keep.has(uid)) removeInstance(uid);
-  for (const w of S.widgets) {
+  for (const w of shown) {
     const it = inst.get(w.uid) || addInstance(w);
     if (it) dock().appendChild(it.el); // appendChild moves existing nodes into the new order
   }
@@ -261,9 +266,11 @@ function settingsHtml() {
   const tog = (k, l) => `<label class="tog"><input type="checkbox" data-set-bool="${k}" ${s[k] ? 'checked' : ''}><span>${l}</span></label>`;
   return `<header><b>Ustawienia</b><span class="sp"></span><button class="ic" data-close>×</button></header><div class="pbody settings">
     <h4>Wygląd</h4>${seg('theme', THEMES)}
-    <h4>Dok</h4><div class="row">Rozmiar ${seg('size', [['S', 'S'], ['M', 'M'], ['L', 'L']])}</div>
+    <h4>Dok</h4><div class="row">Rozmiar ${seg('size', [['S', 'S'], ['M', 'M'], ['L', 'L'], ['XL', 'XL']])}</div>
     <div class="row">Zegar ${seg('clock24', [[false, '12h'], [true, '24h']])}</div>
     <div class="row">Krawędź ${seg('edge', [['bottom', 'Dół'], ['top', 'Góra']])}</div>
+    <div class="row">Położenie ${seg('align', [['left', 'Do lewej'], ['center', 'Na środku']])}</div>
+    <div class="row">Otwieranie aplikacji ${seg('launchAnim', [['mac', 'Podskok'], ['ios', 'iOS'], ['none', 'Bez animacji']])}</div>
     ${tog('hideTaskbar', 'Ukrywaj pasek zadań Windows, gdy dok jest otwarty')}${info.keepTaskbar ? '<small class="muted">Tryb deweloperski (--keep-taskbar): pasek nie jest ukrywany.</small>' : ''}
     ${tog('login', 'Uruchamiaj razem z Windows')}
     <h4>Opinie i pomysły</h4><div class="row"><input data-set-text="feedback" placeholder="Twój e-mail do zgłoszeń" value="${esc(s.feedback)}"><button data-feedback>Napisz</button></div>
@@ -294,7 +301,7 @@ async function updateAct(what) {
 }
 function applySettings() {
   const s = S.settings;
-  document.body.className = `theme-${s.theme} size-${s.size} edge-${s.edge}`;
+  document.body.className = `theme-${s.theme} size-${s.size} edge-${s.edge} align-${s.align} launch-${s.launchAnim}`;
 }
 async function setSetting(k, v) {
   S.settings[k] = v;
@@ -348,14 +355,44 @@ function runInsights() {
 }
 
 // ---------- events ----------
-let interactive = false;
-function setInteractive(v) { if (v !== interactive) { interactive = v; api.dock('interactive', v); } }
+let fsHidden = false; // main.js hid this dock for a fullscreen app on its monitor
+
+// Click-through (idea from Lucent): tell main where this dock is clickable (window-relative CSS px = DIP); main checks the
+// cursor against these rects (pollCursor in main.js). `capture` keeps the window clickable during a press or a drag.
+let hitKey = '', hitRaf = 0, hitCapture = false;
+function sendHit() {
+  hitRaf = 0;
+  if (fsHidden) return;
+  const rects = [], top = S.settings.edge === 'top';
+  const add = (el, pad = 0, grow = 0) => {
+    const r = el.getBoundingClientRect();
+    if (r.width && r.height) rects.push([r.left - pad, r.top - pad - (top ? 0 : grow), r.width + 2 * pad, r.height + 2 * pad + grow].map(Math.round));
+  };
+  const dk = $('#dock');
+  add(dk, 0, $('#items').classList.contains('magnify') ? dk.offsetHeight : 0); // magnified icons (scale up to 1.95) stick out of the dock
+  for (const el of [$('#panel'), $('#menu'), ...$('#toasts').children]) add(el, 12); // the padding bridges the gap to the dock
+  const key = JSON.stringify(rects) + hitCapture;
+  if (key !== hitKey) { hitKey = key; api.dock('hit', { rects, capture: hitCapture }); }
+}
+const queueHit = () => { hitRaf ||= requestAnimationFrame(sendHit); };
+const setCapture = v => { hitCapture = v; sendHit(); };
+function wireHit() {
+  const mo = new MutationObserver(queueHit), ro = new ResizeObserver(queueHit);
+  for (const el of [document.body, $('#items'), $('#panel'), $('#menu')]) mo.observe(el, { attributes: true, attributeFilter: ['hidden', 'class', 'style'] });
+  mo.observe($('#toasts'), { childList: true });
+  for (const s of ['#dock', '#panel', '#menu', '#toasts']) ro.observe($(s));
+  setInterval(sendHit, 250); // catches what the observers miss: animations, transforms, the dock fading back in
+  document.addEventListener('pointerdown', () => setCapture(true), true);
+  for (const ev of ['pointerup', 'pointercancel', 'dragend']) document.addEventListener(ev, () => setCapture(false), true);
+  document.addEventListener('dragstart', () => setCapture(true), true); // a widget drag cancels the pointer at its start
+  // the cursor left the clickable part: the window stops getting mouse events, so run the mouseleave clean-up (magnify, peek)
+  api.on('hover', on => { if (!on) document.dispatchEvent(new Event('mouseleave')); });
+}
 
 function wire() {
-  document.addEventListener('mousemove', e => setInteractive(!!e.target.closest('#dock, #panel:not([hidden]), #menu:not([hidden]), .toast')));
-  document.addEventListener('mouseleave', () => { if (!dragEdge) setInteractive(false); });
+  wireHit();
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { hideMenu(); closePanel(); } });
-  api.on('blur', () => { if (!$('#menu')._keep) hideMenu(); if (!dragEdge) closePanel(); }); // _keep: the tray panel outlives the focus its helper takes
+  api.on('blur', () => { setCapture(false); if (!$('#menu')._keep) hideMenu(); if (!dragEdge) closePanel(); }); // _keep: the tray panel outlives the focus its helper takes
 
   document.addEventListener('click', async e => {
     const t = e.target;
@@ -425,17 +462,18 @@ function wire() {
     const it = w && inst.get(w.dataset.uid);
     const extra = it?.d.menu ? it.d.menu(it.ctx, e) : [];
     if (extra === null) return; // the widget handled the right-click itself
-    showMenu(e.clientX, e.clientY, [
-      ...extra, ...(extra.length ? [['-']] : []),
-      ...(it ? [[`Usuń „${esc(it.d.name)}”`, () => removeWidget(it.uid)], ['-']] : []),
-      ['Widżety…', () => globalAct('picker')],
-      ['Ustawienia', () => globalAct('settings')],
-      [S.settings.edge === 'top' ? 'Przenieś dok na dół' : 'Przenieś dok na górę', () => setSetting('edge', S.settings.edge === 'top' ? 'bottom' : 'top')],
-      ['-'],
-      ['Menedżer zadań', () => api.helper('keys', { combo: 'ctrl+shift+esc' })],
-      ['-'],
-      ['Zamknij nimbar', () => api.dock('quit')],
-    ]);
+    // sections, top to bottom: quit, the widget's own items, dock items, the app's "new window" (marked 'end'), then
+    // Task Manager and settings, so the most used ones sit next to the cursor like on the Windows taskbar
+    const sections = [
+      [['Zamknij nimbar', () => api.dock('quit')]],
+      extra.filter(x => x[2] !== 'end'),
+      [...(it ? [[`Usuń „${esc(it.d.name)}”`, () => removeWidget(it.uid)]] : []),
+        ['Widżety…', () => globalAct('picker')],
+        [S.settings.edge === 'top' ? 'Przenieś dok na dół' : 'Przenieś dok na górę', () => setSetting('edge', S.settings.edge === 'top' ? 'bottom' : 'top')]],
+      extra.filter(x => x[2] === 'end'),
+      [['Menedżer zadań', () => api.helper('keys', { combo: 'ctrl+shift+esc' })], ['Ustawienia paska', () => globalAct('settings')]],
+    ];
+    showMenu(e.clientX, e.clientY, sections.filter(s => s.length).flatMap((s, i) => i ? [['-'], ...s] : s));
     api.dock('focus');
   });
 
@@ -454,6 +492,7 @@ function wire() {
   });
   dock().addEventListener('drop', e => {
     e.preventDefault();
+    if (!IS_PRIMARY) return rebuildDock(); // hidden widgets are missing here: sorting would push them all to the front
     const order = [...dock().children].map(el => el.dataset.uid);
     S.widgets.sort((a, b) => order.indexOf(a.uid) - order.indexOf(b.uid));
     persist('widgets');
@@ -504,7 +543,14 @@ async function boot() {
   api.on('update', pct => { if (!updState?.busy) return; updState.msg = `Pobieram… ${pct}%`; const m = $('#updMsg'); if (m) m.textContent = updState.msg; });
   api.on('store', takeStore);
   // main.js fades the dock out before it hides the window for a fullscreen video or game, and back in after (style.css .fs-out)
-  api.on('fullscreen', on => { document.documentElement.classList.toggle('fs-out', on); if (on) { hideMenu(); closePanel(); } });
+  // while hidden the widgets stop polling (no helper calls during a game); coming back they catch up at once,
+  // so a pomodoro or timer that ran out meanwhile notifies then
+  api.on('fullscreen', on => {
+    document.documentElement.classList.toggle('fs-out', on);
+    fsHidden = on;
+    // only widgets that missed a refresh: toggling a video to fullscreen must not refetch every 10-min API widget
+    if (on) { hideMenu(); closePanel(); } else inst.forEach(it => it.d.every && Date.now() - (it.at || 0) >= it.d.every && update(it));
+  });
   applySettings();
   wire();
   rebuildDock();

@@ -102,10 +102,11 @@ static class Helper
             case "activate": return Activate(new IntPtr(long.Parse(a["hwnd"]!.ToString())), a["toggle"]?.GetValue<bool>() ?? false);
             case "closeWindow": PostMessage(new IntPtr(long.Parse(a["hwnd"]!.ToString())), 0x0010, IntPtr.Zero, IntPtr.Zero); return true;
             case "procs": return await TopProcs();
+            case "trimProcs": return TrimProcs(a["pids"]!.AsArray());
             case "temp": return Temperature();
             case "net": return NetRate();
             case "link": return Link();
-            case "media": return await Media();
+            case "media": return await Media(a?["have"]?.ToString());
             case "mediaCmd": return await MediaCmd(a["action"]!.ToString());
             case "volume": return Volume(DataFlow.Render, a);
             case "mic": return Volume(DataFlow.Capture, a);
@@ -401,8 +402,7 @@ static class Helper
                 GetWindowThreadProcessId(fg, out var pid);
                 bool own = IsOwn((int)pid);
                 if (!own && fg != IntPtr.Zero) LastFg = fg;
-                bool fs = !own && IsFullscreen(fg);
-                RECT fr = default; if (fs) GetWindowRect(fg, out fr);
+                CheckFullscreen(); // also catches a remembered fullscreen window that left fullscreen while in the background
                 var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
                 GetLastInputInfo(ref lii);
                 Send(new
@@ -412,8 +412,7 @@ static class Helper
                     {
                         exe = own ? null : ExeName((int)pid),
                         title = own ? null : WindowText(fg),
-                        fullscreen = fs,
-                        fsRect = fs ? new { x = fr.Left, y = fr.Top, width = fr.Right - fr.Left, height = fr.Bottom - fr.Top } : null, // physical px: main finds the monitor
+                        fsRects = FsRects,
                         idleMs = (uint)Environment.TickCount - lii.dwTime
                     }
                 });
@@ -522,7 +521,7 @@ static class Helper
     static readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, (uint pid, bool own, string path, string app)> WinInfo = new();
     static object ListWindows()
     {
-        var list = new List<object>();
+        var rows = new List<(IntPtr h, string path, string app)>();
         var seen = new HashSet<IntPtr>(); var alive = new HashSet<IntPtr>();
         var fg = LastFg;
         EnumWindows((h, _) =>
@@ -546,12 +545,32 @@ static class Helper
             alive.Add(h);
             if (wi.own) return true;
             seen.Add(h);
-            list.Add(new { hwnd = h.ToInt64().ToString(), title = WindowText(h), wi.path, wi.app, active = h == fg, minimized = IsIconic(h) });
+            rows.Add((h, wi.path, wi.app));
             return true;
         }, IntPtr.Zero);
         foreach (var k in WinInfo.Keys) if (!alive.Contains(k)) WinInfo.TryRemove(k, out _);
         Listed = seen;
-        return list;
+        // snap groups, like the taskbar's: per monitor, the topmost snapped windows that do not overlap; two or more make a set
+        // (the dock groups them by `g`). A lone snapped window is reported too, so the dock keeps a set with a minimized member.
+        // shortcut: Windows keeps no public list of its snap groups, so this one is rebuilt from what is on screen now
+        var tiles = new Dictionary<IntPtr, List<(IntPtr h, RECT r)>>();
+        foreach (var (h, _, _) in rows)
+        {
+            if (IsIconic(h) || !IsWindowArranged(h) || DwmGetWindowRect(h, 9, out var r, 16) != 0) continue; // DWMWA_EXTENDED_FRAME_BOUNDS
+            var mon = MonitorFromWindow(h, 2);
+            if (!tiles.TryGetValue(mon, out var l)) tiles[mon] = l = new();
+            if (!l.Any(o => Math.Min(o.r.Right, r.Right) - Math.Max(o.r.Left, r.Left) > 8 && Math.Min(o.r.Bottom, r.Bottom) - Math.Max(o.r.Top, r.Top) > 8)) l.Add((h, r));
+        }
+        var snap = new Dictionary<IntPtr, object>();
+        foreach (var (mon, l) in tiles)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+            GetMonitorInfo(mon, ref mi);
+            var w = mi.rcWork; double ww = Math.Max(1, w.Right - w.Left), wh = Math.Max(1, w.Bottom - w.Top);
+            foreach (var (h, r) in l) // where the window sits on its monitor, 0..1: the dock draws the set's layout from it
+                snap[h] = new { g = mon.ToInt64().ToString(), r = new[] { (r.Left - w.Left) / ww, (r.Top - w.Top) / wh, (r.Right - r.Left) / ww, (r.Bottom - r.Top) / wh }.Select(v => Math.Round(Math.Clamp(v, 0, 1), 3)).ToArray() };
+        }
+        return rows.Select(x => (object)new { hwnd = x.h.ToInt64().ToString(), title = WindowText(x.h), x.path, x.app, active = x.h == fg, minimized = IsIconic(x.h), snap = snap.GetValueOrDefault(x.h) }).ToList();
     }
     static string WindowAumid(IntPtr h)
     {
@@ -667,8 +686,9 @@ static class Helper
                 if (Interlocked.Exchange(ref windowsDirty, 1) == 1) return;
                 _ = Task.Run(async () =>
                 {
-                    // one update for a burst of events; a steady stream (a terminal spinner in its title) refreshes at most ~7 times a second
-                    await Task.Delay((int)Math.Clamp(150 - (Environment.TickCount64 - lastListAt), 40, 150));
+                    // one update for a burst of events; a steady stream (a terminal spinner in its title) refreshes at most ~7 times a second.
+                    // After a quiet spell the first event goes out on the next timer tick (~15 ms), so a switch shows on the dock at once.
+                    await Task.Delay((int)Math.Clamp(150 - (Environment.TickCount64 - lastListAt), 1, 150));
                     windowsDirty = 0;
                     lastListAt = Environment.TickCount64;
                     var s = JsonSerializer.Serialize(ListWindows());
@@ -677,26 +697,52 @@ static class Helper
                     SendLine("{\"event\":\"windows\",\"data\":" + s + "}");
                 });
             };
-            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800C), (0x8017, 0x8018) })
-                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MINIMIZE start/end, DESTROY/SHOW/HIDE, LOCATIONCHANGE/NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
+            foreach (var (a, b) in new (uint, uint)[] { (0x0003, 0x0003), (0x000B, 0x000B), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800C), (0x8017, 0x8018) })
+                SetWinEventHook(a, b, IntPtr.Zero, WinEvt, 0, 0, 2); // FOREGROUND, MOVESIZEEND (a window dragged into a snap zone), MINIMIZE start/end, DESTROY/SHOW/HIDE, LOCATIONCHANGE/NAMECHANGE, CLOAKED/UNCLOAKED; SKIPOWNPROCESS
             while (GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0) DispatchMessage(ref msg);
         }) { IsBackground = true }.Start();
     }
 
     // Sent only when the state (or the fullscreen window's rect) changes. Called on every move of any window, so the cheap
     // rect test comes first and the process lookup only for a window that really covers its monitor.
+    // Per monitor, the topmost real window decides, whether or not it has the focus: a video on the second screen stays
+    // fullscreen while the user clicks the main screen or the dock, and counts again once a window over it is minimized.
     static string lastFs = "";
+    static readonly object FsLock = new();
+    static object[] FsRects = [];
+    static List<IntPtr> TopFullscreen()
+    {
+        var decided = new HashSet<IntPtr>(); var res = new List<IntPtr>();
+        EnumWindows((h, _) => // top of the z-order first
+        {
+            if (!IsWindowVisible(h) || IsIconic(h)) return true;
+            var ex = GetWindowLongPtr(h, -20).ToInt64();
+            if ((ex & 0x20) != 0 || ((ex & 0x80) != 0 && (ex & 0x40000) == 0)) return true; // click-through overlays, tool windows
+            DwmGetWindowAttribute(h, 14, out int cloaked, 4);
+            if (cloaked != 0 || !GetWindowRect(h, out var r) || r.Right - r.Left < 100 || r.Bottom - r.Top < 100) return true; // hidden UWP, invisible stubs
+            var mon = MonitorFromWindow(h, 0); // MONITOR_DEFAULTTONULL: parked off-screen
+            if (mon == IntPtr.Zero || decided.Contains(mon)) return true;
+            GetWindowThreadProcessId(h, out var pid);
+            if (IsOwn((int)pid)) return true; // the dock itself
+            bool fs = IsFullscreen(h);
+            if (!fs && (ex & 0x8) != 0) return true; // a small always-on-top window (picture-in-picture) leaves the video fullscreen
+            decided.Add(mon);
+            if (fs) res.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return res;
+    }
     static void CheckFullscreen()
     {
-        var fg = GetForegroundWindow();
-        bool fs = IsFullscreen(fg);
-        if (fs) { GetWindowThreadProcessId(fg, out var pid); fs = !IsOwn((int)pid); }
-        RECT r = default;
-        if (fs) GetWindowRect(fg, out r);
-        var key = fs ? $"{r.Left},{r.Top},{r.Right},{r.Bottom}" : "";
-        if (key == lastFs) return;
-        lastFs = key;
-        Send(new { @event = "fullscreen", data = new { fullscreen = fs, fsRect = fs ? new { x = r.Left, y = r.Top, width = r.Right - r.Left, height = r.Bottom - r.Top } : null } });
+        lock (FsLock)
+        {
+            var rs = TopFullscreen().Select(h => { GetWindowRect(h, out var r); return r; }).ToArray();
+            var key = string.Join(";", rs.Select(r => $"{r.Left},{r.Top},{r.Right},{r.Bottom}"));
+            if (key == lastFs) return;
+            lastFs = key;
+            FsRects = rs.Select(r => (object)new { x = r.Left, y = r.Top, width = r.Right - r.Left, height = r.Bottom - r.Top }).ToArray(); // physical px: main finds the monitor
+            Send(new { @event = "fullscreen", data = new { fsRects = FsRects } });
+        }
     }
 
     // peek thumbnails of just the asked windows (Electron's desktopCapturer grabs every window and took ~1 s).
@@ -734,9 +780,10 @@ static class Helper
     {
         if (toggle && h == LastFg && !IsIconic(h)) { ShowWindow(h, 6); LastFg = IntPtr.Zero; return "minimized"; } // SW_MINIMIZE
         if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE
-        keybd_event(0x12, 0, 0, UIntPtr.Zero); // ALT press lets us take foreground
+        // empty mouse input lifts the foreground lock (as PowerToys does); the old ALT trick left Alt stuck
+        // when the new window was elevated and opened Firefox's menu bar
+        mouse_event(0, 0, 0, 0, UIntPtr.Zero);
         SetForegroundWindow(h);
-        keybd_event(0x12, 0, 2, UIntPtr.Zero);
         LastFg = h;
         return "activated";
     }
@@ -817,14 +864,14 @@ static class Helper
 
     // ---------- media ----------
     static GlobalSystemMediaTransportControlsSessionManager mgr;
-    static string thumbKey; static string thumbB64;
+    static string[] thumb; // { title|artist, base64 cover }
     static async Task<GlobalSystemMediaTransportControlsSession> Session()
     {
         mgr ??= await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
         return mgr.GetCurrentSession();
     }
 
-    static async Task<object> Media()
+    static async Task<object> Media(string have)
     {
         var s = await Session();
         if (s == null) return null;
@@ -835,21 +882,25 @@ static class Helper
         var pos = tl.Position.TotalSeconds;
         if (playing) pos += (DateTimeOffset.Now - tl.LastUpdatedTime).TotalSeconds;
         var key = p.Title + "|" + p.Artist;
-        if (key != thumbKey)
+        var t = thumb;
+        if (t?[0] != key)
         {
-            thumbKey = key; thumbB64 = null;
+            string b64 = null;
             try
             {
                 if (p.Thumbnail != null)
                 {
                     using var st = (await p.Thumbnail.OpenReadAsync()).AsStreamForRead();
                     using var ms = new MemoryStream(); await st.CopyToAsync(ms);
-                    thumbB64 = Convert.ToBase64String(ms.ToArray());
+                    b64 = Convert.ToBase64String(ms.ToArray());
                 }
             }
             catch { }
+            thumb = t = new[] { key, b64 }; // one reference: a parallel request never sees a new key with the old cover
         }
-        return new { title = p.Title, artist = p.Artist, album = p.AlbumTitle, app = s.SourceAppUserModelId, playing, position = Math.Min(pos, tl.EndTime.TotalSeconds), duration = tl.EndTime.TotalSeconds, thumb = thumbB64 };
+        // the cover (often 100+ KB of base64) goes only to a caller that does not have it yet: each dock passes its own `have`
+        var kept = have == key;
+        return new { title = p.Title, artist = p.Artist, album = p.AlbumTitle, app = s.SourceAppUserModelId, playing, position = Math.Min(pos, tl.EndTime.TotalSeconds), duration = tl.EndTime.TotalSeconds, thumbKey = key, kept, thumb = kept ? null : t[1] };
     }
 
     static async Task<object> MediaCmd(string action)
@@ -880,8 +931,9 @@ static class Helper
         return new { name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute };
     }
 
-    // EarTrumpet-style mixer: output devices, the default one's master volume and one row per app (its sessions grouped by exe).
-    // Args: device (id) makes it the default output; app (key) with level/mute sets that app's sessions.
+    // EarTrumpet-style mixer: every active output with its master volume and one row per app playing on it (sessions grouped by exe).
+    // Args: device (id) makes it the default output; dev (id) picks the output for level/mute; with app (key) they set that
+    // app's sessions on it instead, and to (id) moves the app to that output.
     static object Audio(JsonObject a)
     {
         using var en = new MMDeviceEnumerator();
@@ -890,43 +942,125 @@ static class Helper
             var pc = (IPolicyConfig)new PolicyConfigClient();
             for (int role = 0; role < 3; role++) pc.SetDefaultEndpoint(a["device"]!.ToString(), role); // console, multimedia, communications
         }
-        using var d = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        var mgr = d.AudioSessionManager;
-        mgr.RefreshSessions();
-        var groups = new Dictionary<string, (string name, string path, List<AudioSessionControl> ss)>();
-        var all = mgr.Sessions;
-        for (int i = 0; i < all.Count; i++)
+        string def, dev = a["dev"]?.ToString(), app = a["app"]?.ToString();
+        using (var dd = en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia)) def = dd.ID;
+        var devs = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
+        var ids = devs.ToDictionary(d => d.ID, d => d.ID, StringComparer.OrdinalIgnoreCase);
+        // Every session on every output. A session plays where it is; an idle one is filed under the output its app was moved
+        // to (EarTrumpet does the same), else Windows leaves it behind on the old output and the app seems not to have moved.
+        var all = new List<(string dev, string key, string name, string path, uint pid, bool active, AudioSessionControl s)>();
+        foreach (var d in devs)
         {
-            var s = all[i];
-            if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired) continue;
-            string key, name, path = null;
-            if (s.IsSystemSoundsSession) { key = "system"; name = "Dźwięki systemowe"; }
-            else
+            var mgr = d.AudioSessionManager;
+            mgr.RefreshSessions();
+            var ss = mgr.Sessions;
+            for (int i = 0; i < ss.Count; i++)
             {
-                var pid = (int)s.GetProcessID;
-                path = ExePath(pid);
-                key = path ?? "pid:" + pid;
-                string desc = null;
-                if (path != null) desc = ExeDescs.GetOrAdd(path, p => { try { return FileVersionInfo.GetVersionInfo(p).FileDescription; } catch { return null; } });
-                name = !string.IsNullOrWhiteSpace(desc) ? desc : path != null ? Path.GetFileNameWithoutExtension(path) : !string.IsNullOrEmpty(s.DisplayName) && !s.DisplayName.StartsWith("@") ? s.DisplayName : "Aplikacja " + pid;
+                var s = ss[i];
+                if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateExpired) continue;
+                var active = s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive;
+                string key, name, path = null, shown = d.ID;
+                uint pid = 0;
+                if (s.IsSystemSoundsSession) { key = "system"; name = "Dźwięki systemowe"; }
+                else
+                {
+                    pid = s.GetProcessID;
+                    path = ExePath((int)pid);
+                    key = path ?? "pid:" + pid;
+                    string desc = null;
+                    if (path != null) desc = ExeDescs.GetOrAdd(path, p => { try { return FileVersionInfo.GetVersionInfo(p).FileDescription; } catch { return null; } });
+                    name = !string.IsNullOrWhiteSpace(desc) ? desc : path != null ? Path.GetFileNameWithoutExtension(path) : !string.IsNullOrEmpty(s.DisplayName) && !s.DisplayName.StartsWith("@") ? s.DisplayName : "Aplikacja " + pid;
+                    if (!active && pid != 0 && PersistedOutput(pid) is string po && ids.TryGetValue(po, out var known)) shown = known;
+                }
+                all.Add((shown, key, name, path, pid, active, s));
             }
-            if (!groups.TryGetValue(key, out var g)) groups[key] = g = (name, path, new List<AudioSessionControl>());
-            g.ss.Add(s);
         }
-        if (a["app"] != null && groups.TryGetValue(a["app"]!.ToString(), out var t))
-            foreach (var s in t.ss)
-            {
-                if (a["level"] != null) s.SimpleAudioVolume.Volume = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
-                if (a["mute"] != null) s.SimpleAudioVolume.Mute = a["mute"]!.GetValue<bool>();
-            }
-        var v = d.AudioEndpointVolume;
-        return new
+        int failed = 0;
+        if (dev != null && app == null && devs.FirstOrDefault(x => x.ID == dev) is MMDevice md)
         {
-            device = d.ID, name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
-            devices = en.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).Select(x => new { id = x.ID, name = DevName(x) }).ToArray(),
-            apps = groups.Select(kv => new { key = kv.Key, kv.Value.name, kv.Value.path, level = Math.Round(kv.Value.ss[0].SimpleAudioVolume.Volume, 2), mute = kv.Value.ss[0].SimpleAudioVolume.Mute })
-                .OrderBy(x => x.key == "system").ThenBy(x => x.name).ToArray()
-        };
+            if (a["level"] != null) md.AudioEndpointVolume.MasterVolumeLevelScalar = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
+            if (a["mute"] != null) md.AudioEndpointVolume.Mute = a["mute"]!.GetValue<bool>();
+        }
+        else if (dev != null)
+        {
+            foreach (var x in all.Where(x => x.dev == dev && x.key == app))
+            {
+                if (a["level"] != null) x.s.SimpleAudioVolume.Volume = (float)Math.Clamp(a["level"]!.GetValue<double>(), 0, 1);
+                if (a["mute"] != null) x.s.SimpleAudioVolume.Mute = a["mute"]!.GetValue<bool>();
+            }
+            // every process of the app on every output: multi-process apps (Discord, Firefox) keep idle sessions elsewhere
+            var to = a["to"]?.ToString();
+            if (to != null) failed = MoveApp(all.Where(x => x.key == app && x.pid != 0).Select(x => x.pid).Distinct(), to == def ? null : to);
+        }
+        // an app that plays somewhere is shown only where it plays, not also beside its idle leftovers
+        var playing = all.Where(x => x.active).Select(x => x.key).ToHashSet();
+        var devices = devs.Select(d =>
+        {
+            var v = d.AudioEndpointVolume;
+            var r = new
+            {
+                id = d.ID, name = DevName(d), level = Math.Round(v.MasterVolumeLevelScalar, 2), mute = v.Mute,
+                apps = all.Where(x => x.dev == d.ID).GroupBy(x => x.key).Where(g => g.Any(x => x.active) || !playing.Contains(g.Key))
+                    .Select(g => { var x = g.First(); return new { key = g.Key, x.name, x.path, level = Math.Round(x.s.SimpleAudioVolume.Volume, 2), mute = x.s.SimpleAudioVolume.Mute }; })
+                    .OrderBy(x => x.key == "system").ThenBy(x => x.name).ToArray()
+            };
+            d.Dispose();
+            return r;
+        }).OrderByDescending(x => x.id == def).ToArray();
+        var main = devices.FirstOrDefault(x => x.id == def);
+        return new { device = def, name = main?.name, level = main?.level ?? 0, mute = main?.mute ?? false, devices, failed };
+    }
+
+    // Per-app output (Settings > Sound > Volume mixer). Undocumented WinRT factory, the one EarTrumpet uses; this vtable is
+    // Windows 10 21H2+ (IID ab3d4648…): IInspectable (6 slots), 19 methods, then Set (25) and GetPersistedDefaultAudioEndpoint (26).
+    // A null device id hands the app back to the default output. The factory lives for the helper's lifetime.
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int SetPersistedFn(IntPtr self, uint pid, int flow, int role, IntPtr dev);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetPersistedFn(IntPtr self, uint pid, int flow, int role, out IntPtr dev);
+    [DllImport("combase.dll", CharSet = CharSet.Unicode)] static extern int WindowsCreateString(string s, int len, out IntPtr h);
+    [DllImport("combase.dll")] static extern int WindowsDeleteString(IntPtr h);
+    [DllImport("combase.dll")] static extern IntPtr WindowsGetStringRawBuffer(IntPtr h, out int len);
+    [DllImport("combase.dll")] static extern int RoGetActivationFactory(IntPtr cls, ref Guid iid, out IntPtr factory);
+    const string MmdevPrefix = @"\\?\SWD#MMDEVAPI#", RenderSuffix = "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+    static readonly Lazy<(IntPtr f, SetPersistedFn set, GetPersistedFn get)> AudioPolicy = new(() =>
+    {
+        const string cn = "Windows.Media.Internal.AudioPolicyConfig";
+        var iid = new Guid("ab3d4648-e242-459f-b02f-541c70306324");
+        WindowsCreateString(cn, cn.Length, out var hc);
+        try
+        {
+            Marshal.ThrowExceptionForHR(RoGetActivationFactory(hc, ref iid, out var f));
+            var vt = Marshal.ReadIntPtr(f);
+            return (f, Marshal.GetDelegateForFunctionPointer<SetPersistedFn>(Marshal.ReadIntPtr(vt, 25 * IntPtr.Size)),
+                Marshal.GetDelegateForFunctionPointer<GetPersistedFn>(Marshal.ReadIntPtr(vt, 26 * IntPtr.Size)));
+        }
+        finally { WindowsDeleteString(hc); }
+    });
+    // Returns how many processes Windows refused; the rest still move.
+    static int MoveApp(IEnumerable<uint> pids, string to)
+    {
+        var (f, set, _) = AudioPolicy.Value;
+        var hd = IntPtr.Zero;
+        if (to != null) { var s = MmdevPrefix + to + RenderSuffix; WindowsCreateString(s, s.Length, out hd); }
+        try { return pids.Count(pid => set(f, pid, 0, 1, hd) < 0 | set(f, pid, 0, 0, hd) < 0); } // render; multimedia, console
+        finally { WindowsDeleteString(hd); }
+    }
+    // The output an app was moved to, as an MMDevice id; null when it follows the default output.
+    static string PersistedOutput(uint pid)
+    {
+        try
+        {
+            var (f, _, get) = AudioPolicy.Value;
+            if (get(f, pid, 0, 1, out var h) < 0 || h == IntPtr.Zero) return null; // role: eMultimedia|eConsole, as EarTrumpet
+            try
+            {
+                var s = Marshal.PtrToStringUni(WindowsGetStringRawBuffer(h, out var n), n);
+                if (s.StartsWith(MmdevPrefix, StringComparison.OrdinalIgnoreCase)) s = s[MmdevPrefix.Length..];
+                if (s.EndsWith(RenderSuffix, StringComparison.OrdinalIgnoreCase)) s = s[..^RenderSuffix.Length];
+                return s;
+            }
+            finally { WindowsDeleteString(h); }
+        }
+        catch { return null; }
     }
 
     // Undocumented but stable since Vista: the only way to change the default audio device (what EarTrumpet and the Sound panel use).
@@ -1104,6 +1238,7 @@ static class Helper
     [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
+    [DllImport("user32")] static extern bool IsWindowArranged(IntPtr h);
     [DllImport("user32")] static extern bool GetMonitorInfo(IntPtr m, ref MONITORINFO mi);
     [DllImport("user32")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
     [DllImport("user32")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
@@ -1129,5 +1264,13 @@ static class Helper
     [DllImport("shell32", CharSet = CharSet.Unicode)] static extern int SHEmptyRecycleBin(IntPtr h, string root, uint flags);
     [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("psapi")] static extern bool EmptyWorkingSet(IntPtr h);
+    // nimbar's own Electron processes (pids from main): idle pages go to the standby list and fault back cheaply if needed
+    static int TrimProcs(JsonArray pids) => pids.Count(x =>
+    {
+        var h = OpenProcess(0x0100 | 0x1000, false, x!.GetValue<int>()); // PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return false;
+        try { return EmptyWorkingSet(h); } finally { CloseHandle(h); }
+    });
     [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr h, int f, StringBuilder s, ref int n);
 }

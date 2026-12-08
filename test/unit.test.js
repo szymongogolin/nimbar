@@ -87,3 +87,16 @@ test('Claude transcript usage is read incrementally', async () => {
   assert.deepStrictEqual(u.models, { opus: 32, sonnet: 5, haiku: 108 });
   require('fs').unlinkSync(f);
 });
+
+test('hit: cursor against window-relative rects, offset by the window position', () => {
+  const hit = require('../lib/hit');
+  const b = { x: 1920, y: 480, width: 1920, height: 650 }, dock = [[700, 600, 500, 48]];
+  assert.strictEqual(hit.inside(dock, { x: 2700, y: 1100 }, b), true);
+  assert.strictEqual(hit.inside(dock, { x: 2700, y: 900 }, b), false); // empty band above the dock clicks through
+  assert.strictEqual(hit.inside(dock, { x: 700, y: 1100 }, b), false); // same spot on the other monitor
+  assert.strictEqual(hit.inside([], { x: 2700, y: 1100 }, b), false);
+  assert.strictEqual(hit.near(dock, { x: 2700, y: 950 }, b, 160), true); // the band above the dock
+  assert.strictEqual(hit.near(dock, { x: 2700, y: 600 }, b, 160), false); // inside the window, far from the dock
+  assert.strictEqual(hit.near(dock, { x: 2400, y: 1100 }, b, 160), false); // beside the dock, past the band
+  assert.strictEqual(hit.near([], { x: 2700, y: 1100 }, b, 160), false);
+});
